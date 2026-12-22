@@ -5,6 +5,7 @@ vim9script
 import './options.vim' as opt
 import './buffer.vim' as buf
 import './util.vim'
+import './offset.vim'
 
 # [bnr] = {
 #   serverDiagnostics: {
@@ -179,6 +180,35 @@ def DeduplicateDiags(diags: list<dict<any>>): list<dict<any>>
   endfor
 
   return result
+enddef
+
+# Limit "diags" to 'maxDiagnostics' items.  If there are more, then return the
+# most severe ones, in the original order for each severity.
+def LimitDiags(diags: list<dict<any>>): list<dict<any>>
+  var maxDiags: number = opt.lspOptions.maxDiagnostics
+  if diags->len() <= maxDiags
+    return diags
+  endif
+
+  var bySeverity: list<list<dict<any>>> = [[], [], [], []]
+  for d in diags
+    var severity: number = d->get('severity', 1)
+    # An unknown severity is displayed as a hint
+    bySeverity[severity < 1 || severity > 4 ? 3 : severity - 1]->add(d)
+  endfor
+  return bySeverity->flattennew(1)->slice(0, maxDiags)
+enddef
+
+# Combine the diagnostics that a server pushed with the ones pulled from it
+def CombineDiags(kindDiags: dict<list<any>>): list<dict<any>>
+  return kindDiags->values()->flattennew(1)->DeduplicateDiags()->LimitDiags()
+enddef
+
+# Decode the position encoding in all the diags
+def DecodeDiags(lspserver: dict<any>, bnr: number, diags: list<dict<any>>)
+  if lspserver.needOffsetEncoding
+    offset.DecodeItemRanges(lspserver, bnr, diags)
+  endif
 enddef
 
 # Remove the diagnostics stored for buffer "bnr"
@@ -451,25 +481,19 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
   var kindDiags: dict<list<any>> = serverDiags->has_key(serverId) ?
       serverDiags[serverId] : {}
 
-  # Count existing diagnostics from this server for other sync kinds
-  var otherDiagCount = kindDiags
-      ->keys()
-      ->filter((_, k) => k != sync_kind)
-      ->reduce((acc, k) => acc + kindDiags[k]->len(), 0)
-  var newDiags: list<dict<any>> = diags_arg->slice(0, opt.lspOptions.maxDiagnostics - otherDiagCount)
-
-  if lspserver.needOffsetEncoding
-    # Decode the position encoding in all the diags
-    newDiags->map((_, dval) => {
-	lspserver.decodeRange(bnr, dval.range)
-	return dval
-      })
-  endif
-
+  var newDiags: list<dict<any>>
   if lspserver.processDiagHandler != null_function
+    # The handler may remove diagnostics or change their severity, so it gets
+    # all of them.  It may also change the list.
+    newDiags = diags_arg->copy()
+    DecodeDiags(lspserver, bnr, newDiags)
     newDiags = lspserver.processDiagHandlerWantsBufnr
 	? lspserver.processDiagHandler(newDiags, bnr)
 	: lspserver.processDiagHandler(newDiags)
+    newDiags = LimitDiags(newDiags)
+  else
+    newDiags = LimitDiags(diags_arg)
+    DecodeDiags(lspserver, bnr, newDiags)
   endif
 
   # The buffer may not be loaded (e.g. a hidden or unloaded buffer). The line
@@ -481,15 +505,9 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
   kindDiags[sync_kind] = newDiags
   serverDiags[serverId] = kindDiags
 
-  var dedupedDiags = []
-  for diags in kindDiags->values()
-    dedupedDiags->extend(diags)
-  endfor
-  dedupedDiags = DeduplicateDiags(dedupedDiags)
-
   # store the diagnostic for each line separately
   var diagsByLnum: dict<list<dict<any>>> = {}
-  for diag in dedupedDiags
+  for diag in CombineDiags(kindDiags)
     var d_start = diag.range.start
     if d_start.line + 1 > lastlnum
       # Make sure the line number is a valid buffer line number
@@ -510,14 +528,7 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
 
   var joinedServerDiags: list<dict<any>> = []
   for kndDiags in serverDiags->values()
-    # De-duplicate diagnostics across push and pull for each server
-    var dedupedServerDiags = []
-    for diags in kndDiags->values()
-      dedupedServerDiags->extend(diags)
-    endfor
-    dedupedServerDiags = DeduplicateDiags(dedupedServerDiags)
-
-    joinedServerDiags->extend(dedupedServerDiags)
+    joinedServerDiags->extend(CombineDiags(kndDiags))
   endfor
 
   var sortedDiags = SortDiags(joinedServerDiags)

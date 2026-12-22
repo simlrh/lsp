@@ -492,13 +492,18 @@ Additionally the following configurations can be made:
 			of language server diagnostics and returns a new list
 			of filtered, or otherwise changed diagnostics.  Can be
 			used to remove unwanted diagnostics, prefix the
-			diagnostics text, etc.  If it accepts a second
-			argument, then it also gets the number of the buffer
-			that the diagnostics are for (this needs Vim
-			9.1.0547).  This includes a function whose second
-			argument is optional and one with a variable number of
-			arguments.  The following example will
-			remove all but errors and warnings: >
+			diagnostics text, etc.  It gets all the diagnostics
+			in a message from the server, even if there are more
+			than |lsp-opt-maxDiagnostics|: that limit applies to
+			the returned list.  The character offsets in the
+			ranges are already converted to character indexes,
+			also when the server uses UTF-8 or UTF-16 offsets.
+			If it accepts a second argument, then it also gets the
+			number of the buffer that the diagnostics are for
+			(this needs Vim 9.1.0547).  This includes a function
+			whose second argument is optional and one with a
+			variable number of arguments.  The following example
+			will remove all but errors and warnings: >
 
 		vim9script
 		g:LspAddServer([{
@@ -1887,10 +1892,13 @@ keepFocusInReferences	|Boolean| option.  Focus on the location list window
 
 						*lsp-opt-maxDiagnostics*
 maxDiagnostics		|Number| option. Maximum number of diagnostics to
-			process when receiving diagnostic notifications
-			from the server. Processing hundreds of diagnostic
-			messages is slow, especially when offset positions
-			need to be decoded. By default this is set to 200.
+			keep for a buffer from each server, as processing
+			hundreds of diagnostic messages is slow. If there are
+			more, then the most severe ones are kept: errors
+			first, then warnings, information and hints, and the
+			first ones that the server sent for each severity.
+			Diagnostics removed by |lsp-cfg-processDiagHandler|
+			are not counted. By default this is set to 200.
 
 					*lsp-opt-noNewlineInCompletion*
 noNewlineInCompletion	|Boolean| option.  Suppress adding a new line on

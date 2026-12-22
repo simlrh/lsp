@@ -33,6 +33,24 @@ export def EncodePosition(lspserver: dict<any>, bnr: number, pos: dict<number>)
   endif
 enddef
 
+# Return the UTF-32 offset for the UTF-8 or UTF-16 offset "character" in the
+# line "text".
+def DecodeCharacter(text: string, character: number, posEncoding: number): number
+  # The offset in an empty line and an out-of-bounds offset are not decoded.
+  if character == 0 || text->empty()
+    return character
+  endif
+
+  var textLen = posEncoding == 16 ? text->strutf16len(true) : text->strlen()
+  if character > textLen
+    return character
+  elseif character == textLen
+    return text->strchars()
+  endif
+  return posEncoding == 16 ? text->charidx(character, true, true)
+			   : text->charidx(character, true)
+enddef
+
 # Decode the character offset in the LSP position "pos" using the encoding
 # negotiated with the language server to a UTF-32 offset.
 #
@@ -47,33 +65,7 @@ export def DecodePosition(lspserver: dict<any>, bnr: number, pos: dict<number>)
 
     :silent! bnr->bufload()
     var text = bnr->getbufline(pos.line + 1)->get(0, '')
-    # If the line is empty then don't decode the character position.
-    if text->empty()
-      return
-    endif
-
-    # If the character position is out-of-bounds, then don't decode the
-    # character position.
-    var textLen = 0
-    if lspserver.posEncoding == 16
-      textLen = text->strutf16len(true)
-    else
-      textLen = text->strlen()
-    endif
-
-    if pos.character > textLen
-      return
-    endif
-
-    if pos.character == textLen
-      pos.character = text->strchars()
-    else
-      if lspserver.posEncoding == 16
-	pos.character = text->charidx(pos.character, true, true)
-      else
-	pos.character = text->charidx(pos.character, true)
-      endif
-    endif
+    pos.character = DecodeCharacter(text, pos.character, lspserver.posEncoding)
   endif
 enddef
 
@@ -108,6 +100,32 @@ export def DecodeRange(lspserver: dict<any>, bnr: number,
 
     DecodePosition(lspserver, bnr, range.start)
     DecodePosition(lspserver, bnr, range.end)
+  endif
+enddef
+
+# Decode the start and end character offsets in the "range" of each of the LSP
+# items "items" to UTF-32 offsets.
+#
+# Passing "lspserver" to a function is slow, as Vim checks the type of each of
+# its many items.  So for a long list this is much faster than calling
+# DecodeRange() for each item.
+export def DecodeItemRanges(lspserver: dict<any>, bnr: number,
+			    items: list<dict<any>>)
+  if has('patch-9.0.1629')
+    const posEncoding: number = lspserver.posEncoding
+    if posEncoding == 32 || bnr <= 0
+      return
+    endif
+
+    :silent! bnr->bufload()
+    for item in items
+      for pos in [item.range.start, item.range.end]
+	if pos.character > 0
+	  var text = bnr->getbufline(pos.line + 1)->get(0, '')
+	  pos.character = DecodeCharacter(text, pos.character, posEncoding)
+	endif
+      endfor
+    endfor
   endif
 enddef
 

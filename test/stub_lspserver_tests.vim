@@ -2896,6 +2896,156 @@ def g:Test_Goto_AutocmdError()
   delete('Xgoto_autocmds.vim')
 enddef
 
+# A server for the maxDiagnostics tests, with a buffer named "fname" to use it
+def MakeDiagServer(fname: string, maxDiags: number,
+		   Handler: func = null_function): dict<any>
+  g:LspOptionsSet({autoHighlightDiags: false, maxDiagnostics: maxDiags})
+  exe $'silent! edit {fname}'
+  setline(1, range(1, 20)->mapnew((_, n) => $'𝔸α line {n}'))
+  var lspserver = MakeTestLspServer([])
+  lspserver.featureEnabled = (_) => true
+  lspserver.processDiagHandler = Handler
+  lspserver.processDiagHandlerWantsBufnr = false
+  return lspserver
+enddef
+
+# A diagnostic on line "lnum", without a severity if that is 0
+def MakeDiag(lnum: number, severity: number, message: string,
+	     character: number = 0): dict<any>
+  var d = {range: {start: {line: lnum - 1, character: character},
+		   end: {line: lnum - 1, character: character + 1}},
+	   message: message}
+  return severity == 0 ? d : d->extend({severity: severity})
+enddef
+
+def BufDiagMessages(): list<string>
+  return diag.GetDiagsForBuf()->mapnew((_, d) => d.message)
+enddef
+
+def CleanupDiagServer()
+  g:LspOptionsSet({maxDiagnostics: 200})
+  ClearBufferDiagnostics()
+  :%bw!
+enddef
+
+# Over the limit, the most severe diagnostics are kept.  A diagnostic without a
+# severity is an error.
+def g:Test_MaxDiagnostics_KeepsMostSevere()
+  var lspserver = MakeDiagServer('XmaxDiagSevere.c', 5)
+  var uri = util.LspBufnrToUri(bufnr())
+  var diags = [
+    MakeDiag(1, 4, 'hint 1'), MakeDiag(2, 3, 'info 1'),
+    MakeDiag(3, 2, 'warning 1'), MakeDiag(4, 4, 'hint 2'),
+    MakeDiag(5, 2, 'warning 2'), MakeDiag(6, 1, 'error 1'),
+    MakeDiag(7, 2, 'warning 3'), MakeDiag(8, 0, 'error 2'),
+    MakeDiag(9, 2, 'warning 4'), MakeDiag(10, 1, 'error 3')]
+  diag.DiagNotification(lspserver, uri, diags, 'push')
+  # The first warnings are kept, and the result is in buffer order
+  assert_equal(['warning 1', 'warning 2', 'error 1', 'error 2', 'error 3'],
+	       BufDiagMessages())
+
+  # Only the first errors are kept if there are too many
+  diags = range(1, 8)->mapnew((_, n) => MakeDiag(n, n % 2, $'error {n}'))
+  diags->insert(MakeDiag(9, 2, 'warning'))
+  diag.DiagNotification(lspserver, uri, diags, 'push')
+  assert_equal(range(1, 5)->mapnew((_, n) => $'error {n}'), BufDiagMessages())
+
+  CleanupDiagServer()
+enddef
+
+# Up to the limit, the order from the server is kept for diagnostics at the
+# same position.  Over it, that is the order for each severity.
+def g:Test_MaxDiagnostics_Order()
+  var lspserver = MakeDiagServer('XmaxDiagOrder.c', 4)
+  var uri = util.LspBufnrToUri(bufnr())
+  var diags = [MakeDiag(1, 4, 'hint'), MakeDiag(1, 2, 'warning 1'),
+	       MakeDiag(1, 1, 'error'), MakeDiag(1, 2, 'warning 2')]
+  diag.DiagNotification(lspserver, uri, diags->deepcopy(), 'push')
+  assert_equal(['hint', 'warning 1', 'error', 'warning 2'], BufDiagMessages())
+
+  diags->add(MakeDiag(1, 1, 'error 2'))
+  diag.DiagNotification(lspserver, uri, diags, 'push')
+  assert_equal(['error', 'error 2', 'warning 1', 'warning 2'],
+	       BufDiagMessages())
+
+  CleanupDiagServer()
+enddef
+
+# processDiagHandler gets all the diagnostics, with decoded positions, and the
+# ones it removes don't count towards the limit.
+def g:Test_MaxDiagnostics_AfterProcessDiagHandler()
+  var seen: list<list<any>> = []
+  var lspserver = MakeDiagServer('XmaxDiagHandler.c', 2, (diags) => {
+    for d in diags
+      seen->add([d.message, d.range.start.character, d.range.end.character])
+    endfor
+    return diags->filter((_, d) => d.message !~ 'silent')
+  })
+  lspserver.posEncoding = 16
+  lspserver.needOffsetEncoding = true
+  var uri = util.LspBufnrToUri(bufnr())
+  # "𝔸" is two UTF-16 code units
+  var diags = [MakeDiag(1, 1, 'silent 1', 2), MakeDiag(2, 1, 'silent 2', 3),
+	       MakeDiag(3, 1, 'silent 3', 9), MakeDiag(4, 2, 'warning', 3),
+	       MakeDiag(5, 1, 'error', 4)]
+  var sent = diags->copy()
+  diag.DiagNotification(lspserver, uri, diags, 'push')
+  assert_equal([['silent 1', 1, 2], ['silent 2', 2, 3], ['silent 3', 8, 9],
+		['warning', 2, 3], ['error', 3, 4]], seen)
+  assert_equal(['warning', 'error'], BufDiagMessages())
+  assert_equal([2, 3], diag.GetDiagsForBuf()
+			  ->mapnew((_, d) => d.range.start.character))
+  # The handler changed its own list
+  assert_equal(sent, diags)
+
+  CleanupDiagServer()
+enddef
+
+# Positions are decoded only for the diagnostics that are kept
+def g:Test_MaxDiagnostics_DecodesKeptPositions()
+  for [encoding, character] in [[8, 7], [16, 4]]
+    var lspserver = MakeDiagServer('XmaxDiagDecode.c', 1)
+    lspserver.posEncoding = encoding
+    lspserver.needOffsetEncoding = true
+    var uri = util.LspBufnrToUri(bufnr())
+    var diags = [MakeDiag(1, 2, 'warning', character),
+		 MakeDiag(2, 1, 'error', character)]
+    diag.DiagNotification(lspserver, uri, diags, 'push')
+    assert_equal(MakeDiag(2, 1, 'error', 3), diag.GetDiagsForBuf()[0])
+    assert_equal(MakeDiag(1, 2, 'warning', character), diags[0])
+    CleanupDiagServer()
+  endfor
+enddef
+
+# Pushed and pulled diagnostics share the limit, whichever comes first
+def g:Test_MaxDiagnostics_PushAndPull()
+  var lspserver = MakeDiagServer('XmaxDiagPushPull.c', 3)
+  var uri = util.LspBufnrToUri(bufnr())
+  var hints = range(1, 5)->mapnew((_, n) => MakeDiag(n, 4, $'hint {n}'))
+  var errors = [MakeDiag(6, 1, 'error 1'), MakeDiag(7, 1, 'error 2')]
+  for [first, second] in [['push', 'pull'], ['pull', 'push']]
+    diag.DiagNotification(lspserver, uri, hints->deepcopy(), first)
+    diag.DiagNotification(lspserver, uri, errors->deepcopy(), second)
+    assert_equal(['hint 1', 'error 1', 'error 2'], BufDiagMessages())
+    assert_equal(['error 2'], diag.GetDiagsByLine(bufnr(), 7, lspserver)
+				  ->mapnew((_, d) => d.message))
+
+    # The hints come back when the errors are gone
+    diag.DiagNotification(lspserver, uri, [], second)
+    assert_equal(['hint 1', 'hint 2', 'hint 3'], BufDiagMessages())
+    diag.DiagNotification(lspserver, uri, [], first)
+    assert_equal([], BufDiagMessages())
+  endfor
+
+  # The limit is lowered below what is already there
+  diag.DiagNotification(lspserver, uri, hints->deepcopy(), 'push')
+  g:LspOptionsSet({maxDiagnostics: 1})
+  diag.DiagNotification(lspserver, uri, errors->deepcopy(), 'pull')
+  assert_equal(['error 1'], BufDiagMessages())
+
+  CleanupDiagServer()
+enddef
+
 # Only here to because the test runner needs it
 def g:StartLangServer(): bool
   return true
