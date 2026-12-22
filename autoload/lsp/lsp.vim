@@ -150,6 +150,75 @@ def LspGetServers(bnr: number, ftype: string): list<dict<any>>
   })
 enddef
 
+# Returns true if "lspserver" was registered with the "serverPerRoot" setting.
+# It is never started itself: each root gets a server created from it.
+def IsPerRoot(lspserver: dict<any>): bool
+  return lspserver.serverPerRoot->type() == v:t_func || lspserver.serverPerRoot
+enddef
+
+# For a server with the "serverPerRoot" setting, return the server for the root
+# of buffer "bnr", creating it if needed.  Returns an empty dict if the buffer
+# has no root.
+def GetRootServer(lspserver: dict<any>, bnr: number): dict<any>
+  # Keep using the attached server, even if the root has changed since
+  for rootServer in lspserver.rootServers->values()
+    if !buf.BufLspServerGetById(bnr, rootServer.id)->empty()
+      return rootServer
+    endif
+  endfor
+
+  var root: string
+  if lspserver.serverPerRoot->type() == v:t_func
+    try
+      root = lspserver.serverPerRoot(bnr)
+    catch
+      # Don't keep the other servers from being used
+      util.ErrMsg($'serverPerRoot of LSP server {lspserver.name} failed: {v:exception}')
+    endtry
+    if root->empty()
+      return {}
+    endif
+  else
+    root = lserver.FindRoot(bnr, lspserver.rootSearchFiles)
+  endif
+
+  root = root->fnamemodify(':p')
+  if root->fnamemodify(':h') !=# root
+    root = root->substitute('[\\/]\+$', '', '')
+  endif
+
+  # The different names of a directory share one server.  It uses the first
+  # name, so that the root matches the names of the buffers.
+  var key = root->resolve()
+  if !lspserver.rootServers->has_key(key)
+    lspserver.rootServers[key] =
+			lserver.NewRootLspServer(lspserver.serverParams, root)
+  endif
+  return lspserver.rootServers[key]
+enddef
+
+# Replace the servers in "lspservers" that have the "serverPerRoot" setting with
+# the ones for the root of buffer "bnr".
+def SelectRootServers(lspservers: list<dict<any>>, bnr: number): list<dict<any>>
+  return lspservers
+    ->mapnew((_, lspserver) => IsPerRoot(lspserver)
+			? GetRootServer(lspserver, bnr) : lspserver)
+    ->filter((_, lspserver) => !lspserver->empty())
+enddef
+
+# Returns the servers for a filetype, including the ones for each root.
+def GetAllServers(ftype: string): list<dict<any>>
+  var lspservers: list<dict<any>> = []
+  for lspserver in ftypeServerMap->get(ftype, [])
+    if IsPerRoot(lspserver)
+      lspservers->extend(lspserver.rootServers->values())
+    else
+      lspservers->add(lspserver)
+    endif
+  endfor
+  return lspservers
+enddef
+
 # Add a LSP server for a filetype
 def LspAddServer(ftype: string, lspsrv: dict<any>)
   var lspsrvlst = ftypeServerMap->has_key(ftype) ? ftypeServerMap[ftype] : []
@@ -196,11 +265,18 @@ export def ShowAllServers()
   # Add filetype to server mapping information
   lines->add('Filetype Information')
   lines->add('====================')
-  for [ftype, lspservers] in ftypeServerMap->items()
+  for [ftype, registered] in ftypeServerMap->items()
+    var lspservers = GetAllServers(ftype)
+    # Also show the servers that were not needed for any root yet
+    lspservers->extend(registered->copy()->filter((_, lspserver) =>
+	IsPerRoot(lspserver) && lspserver.rootServers->empty()))
     for lspserver in lspservers
       lines->add($"Filetype: '{ftype}'")
       lines->add($"Server Name: '{lspserver.name}'")
       lines->add($"Server Path: '{lspserver.path}'")
+      if !lspserver.root->empty()
+        lines->add($"Server Root: '{lspserver.root}'")
+      endif
       lines->add($"Status: {lspserver.running ? 'Running' : 'Not running'}")
       lines->add('')
     endfor
@@ -215,6 +291,9 @@ export def ShowAllServers()
       lines->add($"Buffer: '{bufname(bnr)}'")
       for lspserver in lspservers
         lines->add($"Server Path: '{lspserver.path}'")
+        if !lspserver.root->empty()
+          lines->add($"Server Root: '{lspserver.root}'")
+        endif
         lines->add($"Status: {lspserver.running ? 'Running' : 'Not running'}")
       endfor
       lines->add('')
@@ -278,7 +357,11 @@ def ShowServer(arg: string)
       if !lines->empty()
         lines->extend(['', repeat('=', &columns), ''])
       endif
-      var msg = $"LSP server '{lspserver.name}' is "
+      var msg = $"LSP server '{lspserver.name}' "
+      if !lspserver.root->empty()
+        msg ..= $"for '{lspserver.root}' "
+      endif
+      msg ..= 'is '
       if lspserver.running
         msg ..= 'running'
       else
@@ -339,12 +422,37 @@ def StartServerByUser()
   endif
 
   # Update the list of servers attached to the current file type
-  for lspserver in lspservers
+  for lspserver in lspservers->SelectRootServers(bufnr())
     lspserver.stoppedByUser = false
   endfor
 
   # Add all the buffers with the current file type to the server
   AddBuffersToLsp(ftype)
+enddef
+
+# Remove the buffers with 'filetype' set to "ftype" from their language servers,
+# because "lspservers" are going to stop.  Buffers which use only the servers of
+# other roots are not affected.  Returns the removed buffers which also used a
+# server that keeps running for another root.
+def RemoveBuffersFromLsp(ftype: string, lspservers: list<dict<any>>): list<number>
+  var ids = lspservers->mapnew((_, lspserver) => lspserver.id)
+  var otherRootBufs: list<number> = []
+  for binfo in getbufinfo()
+    if binfo.bufnr->getbufvar('&filetype') != ftype
+      continue
+    endif
+    var attached = buf.BufLspServersGet(binfo.bufnr)
+    var otherRoots = attached->copy()->filter((_, lspserver) =>
+	!lspserver.root->empty() && ids->index(lspserver.id) == -1)
+    if !otherRoots->empty()
+      if otherRoots->len() == attached->len()
+	continue
+      endif
+      otherRootBufs->add(binfo.bufnr)
+    endif
+    RemoveFile(binfo.bufnr)
+  endfor
+  return otherRootBufs
 enddef
 
 # Server stop requested by the user for the file type in the current buffer
@@ -357,11 +465,7 @@ def StopServerByUser()
 
   # Remove all the buffers with the same file type as the current buffer
   var ftype: string = &filetype
-  for binfo in getbufinfo()
-    if binfo.bufnr->getbufvar('&filetype') == ftype
-      RemoveFile(binfo.bufnr)
-    endif
-  endfor
+  var otherRootBufs = RemoveBuffersFromLsp(ftype, lspservers)
 
   # Stop all the servers for this file type
   for lspserver in lspservers
@@ -371,19 +475,20 @@ def StopServerByUser()
       lspserver.stoppedByUser = true
     endif
   endfor
+
+  for bnr in otherRootBufs
+    AddFile(bnr)
+  endfor
 enddef
 
 # Get LSP server running status for filetype "ftype"
 # Return true if running, or false if not found or not running
 export def ServerRunning(ftype: string): bool
-  if ftypeServerMap->has_key(ftype)
-    var lspservers = ftypeServerMap[ftype]
-    for lspserver in lspservers
-      if lspserver.running
-        return true
-      endif
-    endfor
-  endif
+  for lspserver in GetAllServers(ftype)
+    if lspserver.running
+      return true
+    endif
+  endfor
 
   return false
 enddef
@@ -709,6 +814,7 @@ export def AddFile(bnr: number): void
     return
   endif
   var lspservers: list<dict<any>> = LspGetServers(bnr, ftype)
+	->SelectRootServers(bnr)
   if lspservers->empty()
     return
   endif
@@ -874,8 +980,8 @@ enddef
 
 # Send shutdown/exit to all the LSP servers (fast for vim exit)
 export def FastShutdownExitAllServers()
-  for lspservers in ftypeServerMap->values()
-    for lspserver in lspservers
+  for ftype in ftypeServerMap->keys()
+    for lspserver in GetAllServers(ftype)
       if lspserver.running
 	FastShutdownServer(lspserver)
 	lspserver.exitServer()
@@ -914,14 +1020,11 @@ def RestartServer()
     return
   endif
 
-  # Remove all the buffers with the same file type as the current buffer
-  for binfo in getbufinfo()
-    if binfo.bufnr->getbufvar('&filetype') == ftype
-      RemoveFile(binfo.bufnr)
-    endif
-  endfor
-
   var bnr = bufnr()
+  lspservers = lspservers->SelectRootServers(bnr)
+
+  # Remove all the buffers with the same file type as the current buffer
+  RemoveBuffersFromLsp(ftype, lspservers)
 
   for lspserver in lspservers
     if lspserver.running
@@ -1059,6 +1162,16 @@ export def AddServer(serverList: list<dict<any>>)
 
     if !server->has_key('rootSearch') || server.rootSearch->type() != v:t_list
       server.rootSearch = []
+    endif
+
+    if server->has_key('serverPerRoot')
+      if server.serverPerRoot->type() != v:t_bool
+	  && server.serverPerRoot->type() != v:t_func
+	util.ErrMsg($'Setting of serverPerRoot {server.serverPerRoot} is not a Boolean nor a Funcref')
+	continue
+      endif
+    else
+      server.serverPerRoot = false
     endif
 
     if !server->has_key('runIfSearch') ||

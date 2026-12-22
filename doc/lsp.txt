@@ -285,6 +285,43 @@ To add a language server, the following information is needed:
 			as the workspace root for descendant files, for any
 			other files the parent directory of the file is used.
 
+						*lsp-cfg-serverPerRoot*
+	serverPerRoot	(Optional) run a separate language server for each
+			workspace root, for a server that handles only one
+			project.  By default this is set to "v:false": one
+			server, started for the first buffer, is used for all
+			the buffers with a matching filetype.
+
+			If this is set to "v:true", then the root of each
+			buffer is found as described for |lsp-cfg-rootSearch|.
+			This can also be a |Funcref| that takes a buffer
+			number and returns the root directory of the buffer.
+			If it returns an empty string or fails, then this
+			server is not used for the buffer.  "rootSearch" is
+			not used with a function.
+
+			A buffer uses the server that is running for its root.
+			If there is none, then one is started with the root as
+			its working directory.  Names that lead to the same
+			directory through symbolic links share a server, which
+			uses the name that came first.  A buffer keeps its
+			server for as long as it is attached.  A server keeps
+			running when its last buffer is closed.
+
+			The servers all have the same name.  The |:LspServer|
+			sub-commands apply to the server of the current
+			buffer, and |:LspShowAllServers| shows the root of
+			each server.  Example: >
+
+		vim9script
+		g:LspAddServer([{
+			name: 'examplels',
+			filetype: 'example',
+			path: '/usr/local/bin/example-language-server',
+			rootSearch: ['example.toml'],
+			serverPerRoot: true
+		}])
+<
 						*lsp-cfg-runIfSearch*
 	runIfSearch	(Optional) a List of file and directory names used to
 			determine if a server should run or not. The
@@ -455,7 +492,12 @@ Additionally the following configurations can be made:
 			of language server diagnostics and returns a new list
 			of filtered, or otherwise changed diagnostics.  Can be
 			used to remove unwanted diagnostics, prefix the
-			diagnostics text, etc.  The following example will
+			diagnostics text, etc.  If it accepts a second
+			argument, then it also gets the number of the buffer
+			that the diagnostics are for (this needs Vim
+			9.1.0547).  This includes a function whose second
+			argument is optional and one with a variable number of
+			arguments.  The following example will
 			remove all but errors and warnings: >
 
 		vim9script
@@ -1525,7 +1567,9 @@ manage workspace folder scope.
 			    Restart (stop and then start) the language server
 			    for the current buffer. All the loaded buffers
 			    with the same filetype as the current buffer are
-			    added back to the server.
+			    added back to the server.  With
+			    |lsp-cfg-serverPerRoot| only the server for the
+			    root of the current buffer is restarted.
 
 			show {capabilities | initializeRequest | messages
 								| status}
@@ -1566,7 +1610,10 @@ manage workspace folder scope.
 			    the buffers with this filetype.  Opening a new
 			    file with this filetype will not start the
 			    language server till the server is explicitly
-			    started using the start command.
+			    started using the start command.  With
+			    |lsp-cfg-serverPerRoot| the start and stop
+			    commands apply only to the root of the current
+			    buffer.
 
 			trace { off | messages | verbose }
 			    Set the language server debug trace value using
@@ -2952,8 +2999,9 @@ using the |LspAddServer()| function.
 
 The messages printed by the language server to stdout are logged to the
 lsp-<server-name>.log file and the messages printed to stderr are logged to
-the lsp-<server-name>.err file.  The directory used for these files is
-determined as follows:
+the lsp-<server-name>.err file.  With |lsp-cfg-serverPerRoot| a number that
+is different for each server is added to <server-name>.  The directory used for
+these files is determined as follows:
 
   Linux/macOS: Logs are stored in /tmp. If /tmp is missing or not
                writable, the directory in $TMPDIR is used.

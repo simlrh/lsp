@@ -1859,6 +1859,405 @@ def g:Test_RestartServer()
   delete(logfile)
 enddef
 
+# Create the directories Xroots/one and Xroots/two, each with a marker file, and
+# register a stub server for each root.  The server writes its log file to its
+# working directory.
+def SetupRootServers(name: string, PerRoot: any): string
+  var top = $'{getcwd()->resolve()}/Xroots'
+  delete(top, 'rf')
+  for dir in ['one', 'two']
+    mkdir($'{top}/{dir}/sub', 'p')
+    writefile([], $'{top}/{dir}/Xmarker')
+  endfor
+
+  g:LspAddServer([{
+    name: name,
+    filetype: $'{name}ft',
+    path: exepath('python3'),
+    args: [$'{getcwd()}/stub_lspserver.py', 'server.log'],
+    rootSearch: ['Xmarker'],
+    serverPerRoot: PerRoot
+  }])
+  return top
+enddef
+
+# Edit a file with the stub server "name" and return the attached server
+def EditRootFile(name: string, fname: string): dict<any>
+  exe $'silent edit {fname}'
+  exe $'setlocal filetype={name}ft'
+  if !lsp.Server()->empty()
+    g:WaitForAssert(() => assert_true(lsp.Server().ready))
+  endif
+  return lsp.Server()
+enddef
+
+def RootServerMethods(root: string): list<string>
+  return $'{root}/server.log'->readfile()
+    ->mapnew((_, line) => line->json_decode().method)
+    ->filter((_, method) => method !~ 'didChange')
+enddef
+
+# With "serverPerRoot" each root has its own server, running in the root
+def g:Test_ServerPerRoot()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  var top = SetupRootServers('stubroot', true)
+  assert_false(g:LspServerRunning('stubrootft'))
+  :LspShowAllServers
+  assert_equal(1, getline(1, '$')->count("Server Name: 'stubroot'"))
+  :bw!
+
+  autocmd_add([{group: 'LSPTest', event: 'User', replace: true,
+		pattern: 'LspServerReadystubroot',
+		cmd: 'g:LSPTest_ready += 1'}])
+  g:LSPTest_ready = 0
+
+  :set hidden
+  var one = EditRootFile('stubroot', $'{top}/one/a.txt')
+  var two = EditRootFile('stubroot', $'{top}/two/a.txt')
+  assert_equal(2, g:LSPTest_ready)
+  assert_true(g:LspServerRunning('stubrootft'))
+  assert_notequal(one.id, two.id)
+  assert_equal(['stubroot', 'stubroot'], [one.name, two.name])
+  assert_notequal(one.logfile, two.logfile)
+  assert_equal(util.LspFileToUri($'{top}/one/'),
+	       one.rpcInitializeRequest.rootUri)
+  assert_equal(util.LspFileToUri($'{top}/two/'),
+	       two.rpcInitializeRequest.rootUri)
+
+  # Other files in the same root use the same server
+  assert_equal(one.id, EditRootFile('stubroot', $'{top}/one/sub/b.txt').id)
+  assert_equal(two.id, EditRootFile('stubroot', $'{top}/two/sub/b.txt').id)
+
+  # The server of an attached buffer doesn't change with the root
+  writefile([], $'{top}/two/sub/Xmarker')
+  setlocal filetype=stubrootft
+  assert_equal([two.id], buf.CurbufGetServers()->mapnew((_, s) => s.id))
+
+  # The log files show the working directories of the servers
+  for dir in ['one', 'two']
+    assert_equal(['initialize', 'initialized'],
+		 RootServerMethods($'{top}/{dir}'))
+  endfor
+
+  :messages clear
+  :LspServer show status
+  assert_match($"LSP server 'stubroot' for '{top}/two' is running",
+	       execute('messages'))
+  :LspShowAllServers
+  var lines = getline(1, '$')
+  assert_equal(2, lines->count("Server Name: 'stubroot'"))
+  assert_equal(3, lines->count($"Server Root: '{top}/one'"))
+  assert_equal(3, lines->count($"Server Root: '{top}/two'"))
+  :bw!
+
+  # A crash affects only one of the servers
+  one.job->job_stop('kill')
+  g:WaitForAssert(() => assert_false(one.running))
+  assert_true(two.running)
+  assert_true(g:LspServerRunning('stubrootft'))
+  EditRootFile('stubroot', $'{top}/one/c.txt')
+  assert_true(one.running)
+
+  # Exiting Vim stops all the servers
+  lsp.FastShutdownExitAllServers()
+  assert_equal(0, WaitForJobExit(one.job))
+  assert_equal(0, WaitForJobExit(two.job))
+  assert_false(g:LspServerRunning('stubrootft'))
+
+  autocmd_delete([{group: 'LSPTest'}])
+  unlet g:LSPTest_ready
+  :set hidden&
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# "serverPerRoot" can be a function that returns the root
+def g:Test_ServerPerRoot_Funcref()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  var top = SetupRootServers('stubrootfn', (bnr: number): string => {
+    var name = bnr->bufname()->fnamemodify(':p')
+    return name =~ 'none' ? '' : name->matchstr('.*Xroots/[^/]*/')
+  })
+  :set hidden
+
+  # An empty string means no server
+  assert_equal({}, EditRootFile('stubrootfn', $'{top}/one/none.txt'))
+
+  var one = EditRootFile('stubrootfn', $'{top}/one/a.txt')
+  assert_equal($'{top}/one', one.root)
+  assert_equal(['initialize', 'initialized'], RootServerMethods($'{top}/one'))
+
+  # Two names for one directory
+  if has('unix')
+    system($'ln -s one {top}/link')
+    assert_equal(one.id, EditRootFile('stubrootfn', $'{top}/link/b.txt').id)
+  endif
+
+  # A directory which doesn't exist yet
+  var three = EditRootFile('stubrootfn', $'{top}/three/a.txt')
+  assert_equal($'{top}/three', three.root)
+  assert_true(three.running)
+  delete('server.log')
+
+  lsp.FastShutdownExitAllServers()
+  WaitForJobExit(three.job)
+  delete('server.log')
+
+  :messages clear
+  g:LspAddServer([{name: 'stubrootbad', filetype: 'stubrootbadft',
+		   path: exepath('python3'), serverPerRoot: 'Xmarker'}])
+  assert_match('Setting of serverPerRoot Xmarker is not a Boolean',
+	       execute('messages'))
+  v:errmsg = ''
+
+  :set hidden&
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# A root reached through a symbolic link keeps the name used by its buffers
+def g:Test_ServerPerRoot_SymbolicLink()
+  if exepath('python3')->empty() || !has('unix')
+    return
+  endif
+
+  # Not "rootSearch": the current directory is above the link here, so findfile()
+  # returns a relative name, and making that a full name resolves the link
+  var top = SetupRootServers('stubrootlink', (bnr: number): string =>
+    bnr->bufname()->fnamemodify(':p')->matchstr('.*Xroots/[^/]*/'))
+  system($'ln -s one {top}/link')
+  :set hidden
+
+  var link = EditRootFile('stubrootlink', $'{top}/link/a.txt')
+  assert_equal($'{top}/link', link.root)
+  assert_equal(util.LspFileToUri($'{top}/link/'),
+	       link.rpcInitializeRequest.rootUri)
+  assert_equal(0, util.LspBufnrToUri(bufnr())
+    ->stridx(link.rpcInitializeRequest.rootUri))
+  assert_equal(['initialize', 'initialized'], RootServerMethods($'{top}/one'))
+
+  # The other name still uses the same server
+  assert_equal(link.id, EditRootFile('stubrootlink', $'{top}/one/b.txt').id)
+
+  lsp.FastShutdownExitAllServers()
+  WaitForJobExit(link.job)
+  :set hidden&
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# An error in the "serverPerRoot" function doesn't affect the other servers
+def g:Test_ServerPerRoot_FuncrefError()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  var top = SetupRootServers('stubrooterr', (bnr: number): string => {
+    throw 'no root today'
+  })
+  g:LspAddServer([{
+    name: 'stubother',
+    filetype: 'stubrooterrft',
+    path: exepath('python3'),
+    args: ['stub_lspserver.py', $'{top}/other.log']
+  }])
+
+  :messages clear
+  assert_equal('stubother',
+	       EditRootFile('stubrooterr', $'{top}/one/a.txt')->get('name', ''))
+  assert_equal(1, buf.CurbufGetServers()->len())
+  assert_match('serverPerRoot .*stubrooterr.*no root today',
+	       execute('messages'))
+  v:errmsg = ''
+
+  var other = lsp.Server()
+  lsp.FastShutdownExitAllServers()
+  if !other->empty()
+    WaitForJobExit(other.job)
+  endif
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# Changing a definition after adding it doesn't affect the servers for new roots
+def g:Test_ServerPerRoot_DefinitionIsCopied()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  var top = SetupRootServers('stubrootunused', true)
+  var definition = {
+    name: 'stubrootcopy',
+    filetype: 'stubrootcopyft',
+    path: exepath('python3'),
+    args: [$'{getcwd()}/stub_lspserver.py', 'server.log'],
+    rootSearch: ['Xmarker'],
+    initializationOptions: {value: 1},
+    serverPerRoot: true
+  }
+  g:LspAddServer([definition])
+  definition.initializationOptions.value = 2
+  definition.name = 'changed'
+
+  var one = EditRootFile('stubrootcopy', $'{top}/one/a.txt')
+  assert_equal('stubrootcopy', one.name)
+  assert_equal({value: 1}, one.rpcInitializeRequest.initializationOptions)
+
+  lsp.FastShutdownExitAllServers()
+  WaitForJobExit(one.job)
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# ":LspServer" restart, stop and start leave the servers of other roots alone
+def g:Test_ServerPerRoot_RestartStopStart()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  var top = SetupRootServers('stubrootcmd', true)
+  # A server shared by all the roots
+  g:LspAddServer([{
+    name: 'stubshared',
+    filetype: 'stubrootcmdft',
+    path: exepath('python3'),
+    args: ['stub_lspserver.py', $'{top}/shared.log']
+  }])
+  var Attached = (bnr: number): list<string> => buf.BufLspServersGet(bnr)
+    ->mapnew((_, lspserver) => lspserver.name)
+  :set hidden
+
+  EditRootFile('stubrootcmd', $'{top}/two/a.txt')
+  var twoBnr = bufnr()
+  EditRootFile('stubrootcmd', $'{top}/one/a.txt')
+  var oneBnr = bufnr()
+  var one = buf.CurbufGetServerByName('stubrootcmd')
+  var two = buf.BufLspServersGet(twoBnr)
+    ->copy()->filter((_, lspserver) => lspserver.name == 'stubrootcmd')[0]
+  g:WaitForAssert(() => assert_true(one.ready && two.ready))
+  var oneJob = one.job
+  var twoJob = two.job
+
+  :LspServer restart
+  assert_equal(0, WaitForJobExit(oneJob))
+  g:WaitForAssert(() => assert_true(one.ready))
+  assert_notequal(oneJob, one.job)
+  assert_equal(twoJob, two.job)
+  assert_equal('run', twoJob->job_status())
+  g:WaitForAssert(() => assert_equal(2, Attached(oneBnr)->len()))
+  g:WaitForAssert(() => assert_equal(2, Attached(twoBnr)->len()))
+
+  oneJob = one.job
+  :LspServer stop
+  assert_equal(0, WaitForJobExit(oneJob))
+  assert_equal(twoJob, two.job)
+  assert_equal('run', twoJob->job_status())
+  assert_equal([], Attached(oneBnr))
+  # The shared server is stopped for all the buffers
+  assert_equal(['stubrootcmd'], Attached(twoBnr))
+
+  # New files don't start the stopped server
+  assert_equal({}, EditRootFile('stubrootcmd', $'{top}/one/b.txt'))
+  assert_equal(two.id, EditRootFile('stubrootcmd', $'{top}/two/b.txt').id)
+
+  exe $'buffer {oneBnr}'
+  :LspServer start
+  g:WaitForAssert(() => assert_true(one.ready))
+  assert_equal(2, Attached(oneBnr)->len())
+  assert_equal(2, Attached(twoBnr)->len())
+  assert_equal(twoJob, two.job)
+
+  lsp.FastShutdownExitAllServers()
+  WaitForJobExit(two.job)
+  :set hidden&
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# Without a shared server, other roots don't even see their files closed
+def g:Test_ServerPerRoot_RestartKeepsOtherFilesOpen()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  var top = SetupRootServers('stubrootopen', true)
+  :set hidden
+  var two = EditRootFile('stubrootopen', $'{top}/two/a.txt')
+  # The stub server doesn't ask for "didOpen"
+  var closed: list<number> = []
+  two.textdocDidClose = (bnr: number) => {
+    closed->add(bnr)
+  }
+  var one = EditRootFile('stubrootopen', $'{top}/one/a.txt')
+  var job = one.job
+
+  :LspServer restart
+  WaitForJobExit(job)
+  g:WaitForAssert(() => assert_true(one.ready))
+  :LspServer stop
+  assert_equal([], closed)
+
+  lsp.FastShutdownExitAllServers()
+  WaitForJobExit(two.job)
+  :set hidden&
+  :%bw!
+  delete(top, 'rf')
+enddef
+
+# processDiagHandler gets the buffer number if it takes a second argument
+def g:Test_ProcessDiagHandler_BufferNumber()
+  g:LspOptionsSet({autoHighlightDiags: false})
+  silent! edit XdiagHandler.c
+  setline(1, 'abc')
+  var diags = [{range: {start: {line: 0, character: 0},
+			end: {line: 0, character: 1}},
+		severity: 1, message: 'one'}]
+  var uri = util.LspBufnrToUri(bufnr())
+
+  var calls: list<any> = []
+  var diagHandlers = [
+    (d) => {
+      calls->add([d->len()])
+      return d
+    },
+    (d, bnr) => {
+      calls->add([d->len(), bnr])
+      return d
+    }
+  ]
+  for Handler in diagHandlers
+    var lspserver = lserver.NewLspServer({
+	name: 'diaghandler', path: '', args: [], clientCapabilities: {},
+	customNotificationHandlers: {}, customRequestHandlers: {},
+	debug: false, features: {}, forceOffsetEncoding: '',
+	initializationOptions: {}, languageId: '',
+	processDiagHandler: Handler, rootSearch: [], runIfSearch: [],
+	runUnlessSearch: [], syncInit: false, traceLevel: 'off',
+	workspaceConfig: {}
+      })
+    lspserver.featureEnabled = (_) => true
+    diag.DiagNotification(lspserver, uri, diags->deepcopy(), 'push')
+  endfor
+  var expected: list<any> = [[1], [1]]
+  if has('patch-9.1.0547')
+    expected[1]->add(bufnr())
+  else
+    # The arity of the handler is not known
+    expected->remove(1)
+    calls = calls[0 : 0]
+  endif
+  assert_equal(expected, calls)
+
+  ClearBufferDiagnostics()
+  :%bw!
+enddef
+
 # Only here to because the test runner needs it
 def g:StartLangServer(): bool
   return true

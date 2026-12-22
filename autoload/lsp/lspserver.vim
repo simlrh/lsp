@@ -110,6 +110,11 @@ def StartServer(lspserver: dict<any>, bnr: number): number
 		err_cb: function(Error_cb, [lspserver]),
 		exit_cb: function(Exit_cb, [lspserver])}
 
+  # A server for one root runs in that directory, if it exists
+  if lspserver.root->isdirectory()
+    opts.cwd = lspserver.root
+  endif
+
   lspserver.data = ''
   lspserver.stopRequested = false
   lspserver.stoppedCbs = []
@@ -208,20 +213,9 @@ def ServerInitReply(lspserver: dict<any>, initResult: dict<any>,
   endif
 enddef
 
-# Request: "initialize"
-# Param: InitializeParams
-def InitServer(lspserver: dict<any>, bnr: number)
-  # interface 'InitializeParams'
-  var initparams: dict<any> = {}
-  initparams.processId = getpid()
-  initparams.clientInfo = {
-	name: 'Vim',
-	version: v:versionlong->string(),
-      }
-
-  # Compute the rootpath (based on the directory of the buffer)
+# Returns the root directory for the buffer "bnr".
+export def FindRoot(bnr: number, rootSearchFiles: list<any>): string
   var rootPath = ''
-  var rootSearchFiles = lspserver.rootSearchFiles
   var bufDir = bnr->bufname()->fnamemodify(':p:h')
   if !rootSearchFiles->empty()
     rootPath = util.FindNearestRootDir(bufDir, rootSearchFiles)
@@ -238,6 +232,26 @@ def InitServer(lspserver: dict<any>, bnr: number)
     else
       rootPath = bufDir
     endif
+  endif
+
+  return rootPath
+enddef
+
+# Request: "initialize"
+# Param: InitializeParams
+def InitServer(lspserver: dict<any>, bnr: number)
+  # interface 'InitializeParams'
+  var initparams: dict<any> = {}
+  initparams.processId = getpid()
+  initparams.clientInfo = {
+	name: 'Vim',
+	version: v:versionlong->string(),
+      }
+
+  # Compute the rootpath (based on the directory of the buffer)
+  var rootPath = lspserver.root
+  if rootPath->empty()
+    rootPath = FindRoot(bnr, lspserver.rootSearchFiles)
   endif
 
   rootPath = rootPath->fnamemodify(':p')
@@ -2751,6 +2765,17 @@ def GetUniqueServerId(): number
   return UniqueServerIdCounter
 enddef
 
+# Returns true if "Fn" can be called with two arguments.  This is not known, and
+# false is returned, if Vim doesn't support getting the arity of a function.
+def AcceptsTwoArgs(Fn: func): bool
+  if Fn == null_function || !has('patch-9.1.0547')
+    return false
+  endif
+  var arity: dict<any> = Fn->get('arity')
+  return arity.required <= 2
+      && (arity.varargs || arity.required + arity.optional >= 2)
+enddef
+
 export def NewLspServer(serverParams: dict<any>): dict<any>
   var lspserver: dict<any> = {
     id: GetUniqueServerId(),
@@ -2783,6 +2808,7 @@ export def NewLspServer(serverParams: dict<any>): dict<any>
     peekSymbolFilePopup: -1,
     peekSymbolPopup: -1,
     processDiagHandler: serverParams.processDiagHandler,
+    processDiagHandlerWantsBufnr: AcceptsTwoArgs(serverParams.processDiagHandler),
     diagnosticResultIds: {},
     diagnosticPullTimer: -1,
     pendingPullBufnrs: {},
@@ -2791,10 +2817,14 @@ export def NewLspServer(serverParams: dict<any>): dict<any>
     supportsWorkDoneProgress: false,
     sawWorkDoneProgressEnd: false,
     workDoneProgressTokens: {},
+    root: '',
     rootSearchFiles: serverParams.rootSearch->deepcopy(),
     runIfSearchFiles: serverParams.runIfSearch->deepcopy(),
     runUnlessSearchFiles: serverParams.runUnlessSearch->deepcopy(),
     selection: {},
+    serverPerRoot: serverParams->get('serverPerRoot', false),
+    serverParams: serverParams->deepcopy(),
+    rootServers: {},
     signaturePopup: -1,
     cachedBufferContent: {},
     cachedBufferEol: {},
@@ -2892,6 +2922,17 @@ export def NewLspServer(serverParams: dict<any>): dict<any>
     getMessages: function(GetMessages, [lspserver])
   })
 
+  return lspserver
+enddef
+
+# Create a LSP server for the directory "root" from a server definition with
+# the "serverPerRoot" setting.
+export def NewRootLspServer(serverParams: dict<any>, root: string): dict<any>
+  var lspserver: dict<any> = NewLspServer(serverParams)
+  lspserver.root = root
+  # Servers with the same name must not share a log file
+  lspserver.logfile = $'lsp-{lspserver.name}-{lspserver.id}.log'
+  lspserver.errfile = $'lsp-{lspserver.name}-{lspserver.id}.err'
   return lspserver
 enddef
 

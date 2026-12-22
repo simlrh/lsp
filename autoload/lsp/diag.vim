@@ -467,7 +467,9 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
   endif
 
   if lspserver.processDiagHandler != null_function
-    newDiags = lspserver.processDiagHandler(newDiags)
+    newDiags = lspserver.processDiagHandlerWantsBufnr
+	? lspserver.processDiagHandler(newDiags, bnr)
+	: lspserver.processDiagHandler(newDiags)
   endif
 
   # The buffer may not be loaded (e.g. a hidden or unloaded buffer). The line
