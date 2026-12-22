@@ -1416,6 +1416,29 @@ export def Rename(a_newName: string)
   lspserver.renameSymbol(newName)
 enddef
 
+# Rename the file in the current buffer.
+# Uses LSP "workspace/willRenameFiles" request
+export def RenameFile(a_newName: string)
+  var lspserver: dict<any> = buf.CurbufGetServerChecked('fileRename')
+  if lspserver->empty()
+    return
+  endif
+
+  var newName: string = a_newName
+  if newName->empty()
+    var curName: string = expand('%:t')
+    newName = input($"Rename file '{curName}' to: ", curName, 'file')
+    if newName->empty()
+      return
+    endif
+
+    # clear the input prompt
+    :echo "\r"
+  endif
+
+  lspserver.renameFile(newName)
+enddef
+
 # Perform a code action
 # Uses LSP "textDocument/codeAction" request
 def CurbufGetCodeActionServersChecked(): list<dict<any>>

@@ -48,6 +48,7 @@ var SupportedCheckFns = {
   documentRangeFormatting: (lspserver) => lspserver.isDocumentRangeFormattingProvider,
   documentHighlight: (lspserver) => lspserver.isDocumentHighlightProvider,
   documentSymbol: (lspserver) => lspserver.isDocumentSymbolProvider,
+  fileRename: (lspserver) => lspserver.isFileRenameProvider,
   foldingRange: (lspserver) => lspserver.isFoldingRangeProvider,
   hover: (lspserver) => lspserver.isHoverProvider,
   implementation: (lspserver) => lspserver.isImplementationProvider,

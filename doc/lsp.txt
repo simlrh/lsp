@@ -600,6 +600,8 @@ these commands is provided later in this section.
 :LspPeekTypeDef		Open the type definition of the symbol under cursor in
 			a popup window.
 :LspRename		Rename the current symbol.
+:LspRenameFile		Rename the file in the current buffer and update
+			references to it in other files.
 :LspSelectionExpand	Expand the current symbol range visual selection
 :LspSelectionShrink	Shrink the current symbol range visual selection
 :LspServer		Command to display the status and messages from a
@@ -1234,6 +1236,28 @@ Commands to modify, rename, or format your code using the language server.
 			This command requires a server that supports
 			|lsp-features-rename|.  If rename is unsupported,
 			an error is displayed and no request is sent.
+
+							*:LspRenameFile*
+:LspRenameFile [newName] Rename the file in the current buffer.
+
+			When [newName] is not given, then you will be prompted
+			to enter the new name for the file.  The prompt is
+			pre-filled with the current file name.  You can press
+			<Esc> or enter an empty string in the prompt to cancel
+			the operation.  [newName] may be a path relative to
+			the directory of the current file, or an absolute
+			path.
+
+			This command requires a server that supports
+			|lsp-features-fileRename|
+			(workspace.fileOperations.willRename). If unsupported,
+			an error is displayed and no request is sent.
+
+			Only renaming a single file is supported; renaming a
+			directory is not.
+
+			Unsaved changes in the current buffer are written to
+			disk before the file is renamed.
 
 							*:LspSelectionExpand*
 :LspSelectionExpand	Start a character-wise visual selection using the
@@ -3355,6 +3379,8 @@ documentHighlight		Used by the |:LspHighlight| and the
 					*lsp-features-documentSymbol*
 documentSymbol			Used by the |:LspDocumentSymbol| and the
 				|:LspOutline| commands.
+					*lsp-features-fileRename*
+fileRename			Used by the |:LspRenameFile| command.
 						*lsp-features-foldingRange*
 foldingRange			Used by the |:LspFold| command.
 						*lsp-features-hover*

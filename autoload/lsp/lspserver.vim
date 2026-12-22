@@ -1981,6 +1981,84 @@ def RenameSymbol(lspserver: dict<any>, newName: string)
   textedit.ApplyWorkspaceEdit(reply.result)
 enddef
 
+# Return true if "fname" (an absolute file path) matches at least one of the
+# FileOperationFilter entries in "filters" (part of the
+# workspace.fileOperations.willRename server capability).  An empty filter
+# list is treated as "matches everything", since some servers advertise
+# support without any filters.
+def FileRenameFilterMatch(filters: list<dict<any>>, fname: string): bool
+  if filters->empty()
+    return true
+  endif
+
+  for filter in filters
+    if filter->get('scheme', 'file') != 'file'
+      continue
+    endif
+    var matches: string = filter.pattern->get('matches', 'file')
+    if matches == 'folder'
+      continue
+    endif
+    var pat: string = glob2regpat(filter.pattern.glob)
+    if fname =~ pat
+      return true
+    endif
+  endfor
+
+  return false
+enddef
+
+# Request: "workspace/willRenameFiles"
+# Param: RenameFilesParams
+# Renames the current buffer's file on disk and, if the server supports the
+# workspace.fileOperations.willRename capability, applies the WorkspaceEdit
+# the server returns (e.g. updated import specifiers in other files) before
+# performing the rename.
+def RenameFile(lspserver: dict<any>, newName: string)
+  var bnr: number = bufnr()
+  var old_fname: string = bnr->bufname()->fnamemodify(':p')
+  var new_fname: string = newName
+  if new_fname->fnamemodify(':h') ==# '.'
+    new_fname = old_fname->fnamemodify(':h') .. '/' .. new_fname
+  endif
+  new_fname = new_fname->fnamemodify(':p')
+
+  if new_fname->filereadable() || new_fname->isdirectory()
+    util.ErrMsg($'Rename file failed, {new_fname} already exists')
+    return
+  endif
+
+  if lspserver.isFileRenameProvider &&
+      FileRenameFilterMatch(lspserver.fileRenameFilters, old_fname)
+    var oldUri: string = util.LspFileToUri(old_fname)
+    var newUri: string = util.LspFileToUri(new_fname)
+    var param: dict<any> = {files: [{oldUri: oldUri, newUri: newUri}]}
+
+    var reply = lspserver.rpc('workspace/willRenameFiles', param)
+
+    # Result: WorkspaceEdit | null
+    if !reply->empty() && !reply.result->empty()
+      # result: WorkspaceEdit
+      DecodeWorkspaceEdit(lspserver, reply.result)
+      textedit.ApplyWorkspaceEdit(reply.result)
+    endif
+  endif
+
+  # Persist any unsaved changes to the old file before moving it, so the
+  # renamed file on disk matches what is in the buffer.
+  if bnr->getbufvar('&modified')
+    silent! update
+  endif
+
+  lspserver.textdocDidClose(bnr)
+
+  new_fname->fnamemodify(':h')->mkdir('p')
+  silent! execute $'keepalt saveas! {fnameescape(new_fname)}'
+  old_fname->delete()
+
+  lspserver.textdocDidOpen(bnr, bnr->getbufvar('&filetype'))
+enddef
+
 # Decode the range in "CodeAction"
 def DecodeCodeAction(lspserver: dict<any>, actionList: list<dict<any>>)
   if !lspserver.needOffsetEncoding
@@ -2724,6 +2802,7 @@ export def NewLspServer(serverParams: dict<any>): dict<any>
     inlayHintsShow: function(InlayHintsShow, [lspserver]),
     typeHierarchy: function(TypeHierarchy, [lspserver]),
     renameSymbol: function(RenameSymbol, [lspserver]),
+    renameFile: function(RenameFile, [lspserver]),
     codeAction: function(CodeAction, [lspserver]),
     codeActionAsync: function(CodeActionAsync, [lspserver]),
     pullDiagnostics: function(PullDiagnostics, [lspserver]),

@@ -447,6 +447,17 @@ export def ProcessServerCaps(lspserver: dict<any>, caps: dict<any>)
   else
     lspserver.isClangdInlayHintsProvider = false
   endif
+
+  # workspace.fileOperations.willRename
+  lspserver.isFileRenameProvider = false
+  lspserver.fileRenameFilters = []
+  if lspserver.caps->has_key('workspace') &&
+      lspserver.caps.workspace->has_key('fileOperations') &&
+      lspserver.caps.workspace.fileOperations->has_key('willRename')
+    lspserver.isFileRenameProvider = true
+    lspserver.fileRenameFilters =
+		lspserver.caps.workspace.fileOperations.willRename->get('filters', [])
+  endif
 enddef
 
 # Return all the LSP client capabilities
@@ -651,6 +662,11 @@ export def GetClientCaps(): dict<any>
       configuration: true,
       symbol: {
 	dynamicRegistration: false
+      },
+      fileOperations: {
+	dynamicRegistration: false,
+	willRename: true,
+	didRename: true
       }
     },
     # This is the way clangd expects to be informated about supported encodings:
