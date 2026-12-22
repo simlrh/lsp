@@ -1626,6 +1626,62 @@ def g:Test_InitServer_ClientCapabilities()
   assert_notequal(['plaintext'], defaultCaps.textDocument.hover.contentFormat)
 enddef
 
+# Test for the didOpenParams language server setting
+def g:Test_DidOpenParams()
+  silent! edit XdidOpenParams.c
+  setline(1, 'abc')
+  var bnr = bufnr()
+  var document = {uri: util.LspBufnrToUri(bnr), languageId: 'c',
+		  version: bnr->getbufvar('changedtick'), text: "abc\n"}
+  var notifications: list<dict<any>> = []
+
+  # By default only the required parameter is sent
+  var lspserver = MakeTestLspServer(notifications)
+  lspserver.supportsDidOpenClose = true
+  lspserver.textdocDidOpen(bnr, 'c')
+  assert_equal([{method: 'textDocument/didOpen',
+		 params: {textDocument: document}}], notifications)
+
+  # Other parameters are added, but can't replace the document
+  var params = lspserver.serverParams->deepcopy()
+  params.didOpenParams = {buildMode: 'never', nested: {a: [1]},
+			  textDocument: {uri: 'file:///other'}}
+  var servers = [lserver.NewLspServer(params),
+		 lserver.NewRootLspServer(params, '/')]
+  # The setting is copied
+  params.didOpenParams.nested.a[0] = 2
+  for server in servers
+    server.supportsDidOpenClose = true
+    server.sendNotification = function(CaptureNotification, [notifications])
+    # Sent each time a file is opened
+    for _ in range(2)
+      notifications->filter('0')
+      server.textdocDidOpen(bnr, 'c')
+      assert_equal([{method: 'textDocument/didOpen',
+		     params: {buildMode: 'never', nested: {a: [1]},
+			      textDocument: document}}], notifications)
+    endfor
+  endfor
+
+  :%bw!
+enddef
+
+# Test for validating the didOpenParams language server setting
+def g:Test_AddServer_DidOpenParams()
+  var servers: list<dict<any>> = [
+    {name: 'didOpenDict', didOpenParams: {buildMode: 'never'}},
+    {name: 'didOpenList', didOpenParams: ['never']},
+    {name: 'didOpenDefault'}
+  ]
+  for server in servers
+    server->extend({filetype: 'XdidOpenParamsTest', path: v:progpath})
+  endfor
+  # The registered server settings are normalized in place
+  lsp.AddServer(servers)
+  assert_equal([{buildMode: 'never'}, {}, {}],
+	       servers->mapnew((_, server) => server.didOpenParams))
+enddef
+
 # Test for validating the traceLevel language server setting
 def g:Test_AddServer_TraceLevel()
   var servers: list<dict<any>> = [

@@ -778,7 +778,8 @@ enddef
 # Send a file/document opened notification to the language server.
 def TextdocDidOpen(lspserver: dict<any>, bnr: number, ftype: string): void
   # Notification: 'textDocument/didOpen'
-  # Params: DidOpenTextDocumentParams
+  # Params: DidOpenTextDocumentParams, plus any extra parameters from the
+  # "didOpenParams" setting
 
   var languageId: string = ftype
 
@@ -797,7 +798,8 @@ def TextdocDidOpen(lspserver: dict<any>, bnr: number, ftype: string): void
     return
   endif
 
-  var params = {
+  # Add "textDocument" last, so that the setting can't replace it
+  var params: dict<any> = lspserver.didOpenParams->copy()->extend({
     textDocument: {
       uri: util.LspBufnrToUri(bnr),
       languageId: languageId,
@@ -805,7 +807,7 @@ def TextdocDidOpen(lspserver: dict<any>, bnr: number, ftype: string): void
       version: bnr->getbufvar('changedtick'),
       text: LinesText(newBufLines, bnr->getbufvar('&eol'))
     }
-  }
+  })
   lspserver.sendNotification('textDocument/didOpen', params)
 enddef
 
@@ -2955,6 +2957,7 @@ export def NewLspServer(serverParams: dict<any>): dict<any>
     customNotificationHandlers: serverParams.customNotificationHandlers->deepcopy(),
     customRequestHandlers: serverParams.customRequestHandlers->deepcopy(),
     debug: serverParams.debug,
+    didOpenParams: serverParams->get('didOpenParams', {})->deepcopy(),
     features: serverParams.features->deepcopy(),
     forceOffsetEncoding: serverParams.forceOffsetEncoding,
     initializationOptions: serverParams.initializationOptions->deepcopy(),

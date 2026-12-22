@@ -398,6 +398,24 @@ Additionally the following configurations can be made:
 			handle.  The provided request handlers will be called
 			with a reference to the "lspserver" and the "request".
 
+						*lsp-cfg-didOpenParams*
+	didOpenParams	(Optional) a |Dict| value with additional parameters to
+			send to this language server in each
+			"textDocument/didOpen" notification.  Can be used with
+			servers that extend this notification.  The standard
+			"textDocument" parameter can't be changed.  For
+			example, the following stops the Lean language server
+			from building the imports of a file when it is
+			opened: >
+
+		vim9script
+		g:LspAddServer([{
+			filetype: 'lean',
+			path: 'lake',
+			args: ['serve'],
+			didOpenParams: {dependencyBuildMode: 'never'}
+		}])
+<
 	features				*lsp-cfg-features*
 			(Optional) toggle which features should be enabled for
 			a given language server. See |lsp-multiple-servers|

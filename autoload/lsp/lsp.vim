@@ -1097,6 +1097,11 @@ export def AddServer(serverList: list<dict<any>>)
       server.clientCapabilities = {}
     endif
 
+    if !server->has_key('didOpenParams')
+	|| server.didOpenParams->type() != v:t_dict
+      server.didOpenParams = {}
+    endif
+
     if !server->has_key('forceOffsetEncoding')
 	|| server.forceOffsetEncoding->type() != v:t_string
 	|| (server.forceOffsetEncoding != 'utf-8'
