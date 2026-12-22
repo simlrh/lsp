@@ -562,7 +562,8 @@ def Rpc(lspserver: dict<any>, method: string, params: any, opts: dict<any> = {})
 enddef
 
 # LSP server asynchronous RPC callback
-def AsyncRpcCb(lspserver: dict<any>, method: string, RpcCb: func, chan: channel, reply: dict<any>)
+def AsyncRpcCb(lspserver: dict<any>, method: string, RpcCb: func,
+	       handleError: bool, chan: channel, reply: dict<any>)
   if lspserver.debug
     lspserver.traceLog($'Got response {reply->json_encode()}')
   endif
@@ -574,7 +575,9 @@ def AsyncRpcCb(lspserver: dict<any>, method: string, RpcCb: func, chan: channel,
     if reply->has_key('error')
       # Capture error details
       error = reply.error
-      ProcessLspServerError(method, error)
+      if handleError
+	ProcessLspServerError(method, error)
+      endif
     elseif !reply->has_key('result')
       # No result and no error is itself an error
       error = {
@@ -582,7 +585,9 @@ def AsyncRpcCb(lspserver: dict<any>, method: string, RpcCb: func, chan: channel,
         message: 'Internal error',
         data: $'request {method} failed (no result)'
       }
-      util.ErrMsg($'request {method} failed (no result)')
+      if handleError
+	util.ErrMsg($'request {method} failed (no result)')
+      endif
     elseif reply.result != v:null
       # Success case
       result = reply.result
@@ -617,7 +622,10 @@ enddef
 # Send an async RPC request message to the LSP server with a callback function.
 # Returns the LSP message id.  This id can be used to cancel the RPC request
 # (if needed).  Returns -1 on error.
-def AsyncRpc(lspserver: dict<any>, method: string, params: any, Cbfunc: func): number
+# If "handleError" in "opts" is false, then an error reply isn't displayed.  It
+# is only passed to the callback function.
+def AsyncRpc(lspserver: dict<any>, method: string, params: any, Cbfunc: func,
+	     opts: dict<any> = {}): number
   var req = {
     method: method,
     params: params
@@ -630,12 +638,14 @@ def AsyncRpc(lspserver: dict<any>, method: string, params: any, Cbfunc: func): n
   endif
 
   # Do the asynchronous RPC call
-  var Fn = function('AsyncRpcCb', [lspserver, method, Cbfunc])
+  var handleError: bool = opts->get('handleError', true)
+  var Fn = function('AsyncRpcCb', [lspserver, method, Cbfunc, handleError])
 
   var reply: dict<any>
   if get(g:, 'LSPTest')
     # When running LSP tests, make this a synchronous RPC call
-    reply = Rpc(lspserver, method, params)
+    # Rpc() drops an error reply, but this callback wants to see it
+    reply = handleError ? Rpc(lspserver, method, params) : job->ch_evalexpr(req)
     Fn(test_null_channel(), reply)
   else
     # Otherwise, make an asynchronous RPC call
@@ -1135,6 +1145,147 @@ def ResolveCompletion(lspserver: dict<any>, item: dict<any>, sync: bool = false)
   return {}
 enddef
 
+# The last request sent by RequestLocations().  There is only one for all the
+# servers, as the user can go to only one place.
+var locationRequest: dict<any> = {}
+
+# IDs of the visible popup windows which wait for an answer, such as a menu.
+# These get the keys and stay open when the cursor moves, unlike a popup with
+# information about the text at the cursor.
+def GetMenuPopups(): list<number>
+  return popup_list()->filter((_, id) => {
+    var popupOpts = id->popup_getoptions()
+    return popupOpts->has_key('filter')
+	&& popupOpts->get('moved', [0, 0, 0]) == [0, 0, 0]
+	&& id->popup_getpos()->get('visible', 0)
+  })
+enddef
+
+# What the user is looking at.  While this stays the same, the reply to a
+# request is still wanted.
+def GetLocationContext(): dict<any>
+  return {
+    winid: win_getid(),
+    bnr: bufnr(),
+    changedtick: b:changedtick,
+    pos: getpos('.'),
+    # A command used after CTRL-O goes back to Insert mode
+    mode: mode(1)->substitute('^niI$', 'i', '')
+  }
+enddef
+
+# Returns true if only the text has changed since the location request "req" was
+# sent, for example by a formatter which runs after saving the file.  The cursor
+# may have moved along with the text, but must be on the same word.
+def OnlyTextChanged(req: dict<any>, context: dict<any>): bool
+  return context.changedtick != req.context.changedtick
+      && context.winid == req.context.winid
+      && context.bnr == req.context.bnr
+      && context.mode == req.context.mode
+      && context.mode !~ '^[iR]'
+      && expand('<cword>') == req.cword
+enddef
+
+# Process the reply in the location request "req", unless there is a newer
+# request or the user has gone on to something else.
+def LocationReply(req: dict<any>)
+  if req isnot locationRequest
+    return
+  endif
+
+  var context = GetLocationContext()
+  var menuOpened = GetMenuPopups()
+    ->indexof((_, id) => req.menus->index(id) == -1) != -1
+  if context != req.context || menuOpened
+    if !menuOpened && !req.resent && OnlyTextChanged(req, context)
+      # The locations in the reply can be wrong now.  Ask once more.
+      req.resent = true
+      SendLocationRequest(req)
+    else
+      locationRequest = {}
+    endif
+    return
+  endif
+
+  locationRequest = {}
+  if req.silent
+    silent req.ReplyCb(req.reply, req.error)
+  else
+    req.ReplyCb(req.reply, req.error)
+  endif
+enddef
+
+# Process the reply to a location request from a timer.  The callback of rpc_a()
+# is called inside a :try, where an error in an autocommand for the opened file
+# would abort the jump.
+def LocationReplyTimer(req: dict<any>, _: number)
+  # The timer can go off in the middle of an autocommand or a blocking request.
+  # Don't change the current buffer or window under these.  Also wait for the
+  # user to answer a hit-enter or more prompt.
+  if state('wx') != '' || mode(1) =~ '^r'
+    timer_start(20, function(LocationReplyTimer, [req]))
+    return
+  endif
+
+  LocationReply(req)
+enddef
+
+# Send the location request "req" for the current cursor position
+def SendLocationRequest(req: dict<any>)
+  # Send the pending buffer changes to the language server
+  listener_flush()
+
+  req.job = req.lspserver.job
+  req.id = -1
+  req.context = GetLocationContext()
+  req.answered = false
+  req.reply = v:null
+  req.error = {}
+
+  var params = req.lspserver.getTextDocPosition(true)->extend(req.args)
+  var id = req.lspserver.rpc_a(req.method, params, (_, reply, error) => {
+    req.answered = true
+    req.reply = reply
+    req.error = error
+    if req.id != -1
+      timer_start(0, function(LocationReplyTimer, [req]))
+    endif
+  }, {handleError: false})
+  if id == -1 || req.answered
+    # The request wasn't sent, or rpc_a() was synchronous
+    LocationReply(req)
+  else
+    req.id = id
+  endif
+enddef
+
+# Send a request for the locations related to the symbol under the cursor,
+# without waiting for the reply.  "ReplyCb" is called with the result and the
+# error, but only if the user is still at the same place by then.  This replaces
+# the previous request.
+def RequestLocations(lspserver: dict<any>, method: string, args: dict<any>,
+		     cmdmods: string, ReplyCb: func(any, dict<any>))
+  if !locationRequest->empty() && !locationRequest.answered
+      && locationRequest.job == locationRequest.lspserver.job
+      && locationRequest.job->job_status() == 'run'
+    # Not needed anymore.  After a restart the ID means something else.
+    locationRequest.lspserver.sendNotification('$/cancelRequest',
+					       {id: locationRequest.id})
+  endif
+
+  locationRequest = {
+    lspserver: lspserver,
+    method: method,
+    args: args,
+    cword: expand('<cword>'),
+    menus: GetMenuPopups(),
+    silent: cmdmods =~ '\<silent\>',
+    resent: false,
+    ReplyCb: ReplyCb
+  }
+  SendLocationRequest(locationRequest)
+enddef
+
 # Jump to or peek a symbol location.
 #
 # Send 'msg' to a LSP server and process the reply.  'msg' is one of the
@@ -1154,8 +1305,22 @@ enddef
 # Result: Location | Location[] | LocationLink[] | null
 def GotoSymbolLoc(lspserver: dict<any>, msg: string, peekSymbol: bool,
 		  cmdmods: string, count: number)
-  var reply = lspserver.rpc(msg, lspserver.getTextDocPosition(true), {handleError: false})
-  if reply->empty() || reply.result->empty()
+  # These belong to the command and are different when the reply comes
+  var vcount: number = v:count
+  var cword: string = expand('<cword>')
+
+  RequestLocations(lspserver, msg, {}, cmdmods, (result, _) => {
+    GotoSymbolLocReply(lspserver, msg, peekSymbol, cmdmods, count, vcount,
+		       cword, result)
+  })
+enddef
+
+# Process the reply to the request sent by GotoSymbolLoc().  "vcount" and
+# "cword" are the values of v:count and <cword> for the command.
+def GotoSymbolLocReply(lspserver: dict<any>, msg: string, peekSymbol: bool,
+		       cmdmods: string, count: number, vcount: number,
+		       cword: string, result: any)
+  if result->empty()
     var emsg: string
     if msg == 'textDocument/declaration'
       emsg = 'symbol declaration is not found'
@@ -1171,9 +1336,9 @@ def GotoSymbolLoc(lspserver: dict<any>, msg: string, peekSymbol: bool,
 	  # 'tjump' works better with multiple tags.
 	  # Use commands as mappings close selection dialog immediately!
 	  if peekSymbol
-	    execute (v:count > 0 ? ':' .. v:count .. 'ptag' : 'ptjump') expand('<cword>')
+	    execute (vcount > 0 ? $':{vcount}ptag' : 'ptjump') cword
 	  else
-	    execute (v:count > 0 ? ':' .. v:count .. 'tag' : 'tjump') expand('<cword>')
+	    execute (vcount > 0 ? $':{vcount}tag' : 'tjump') cword
 	  endif
 	catch /^Vim\%((\a\+)\)\=:E42[36]/
 	endtry
@@ -1186,7 +1351,6 @@ def GotoSymbolLoc(lspserver: dict<any>, msg: string, peekSymbol: bool,
     return
   endif
 
-  var result = reply.result
   var location: dict<any>
   if result->type() == v:t_list
     if count == 0
@@ -1383,7 +1547,8 @@ enddef
 
 # Request: "textDocument/references"
 # Param: ReferenceParams
-def ShowReferences(lspserver: dict<any>, peek: bool): void
+def ShowReferences(lspserver: dict<any>, peek: bool,
+		   cmdmods: string = ''): void
   # Check whether LSP server supports getting reference information
   if !lspserver.isReferencesProvider
     util.ErrMsg('LSP server does not support showing references')
@@ -1392,49 +1557,42 @@ def ShowReferences(lspserver: dict<any>, peek: bool): void
 
   # interface ReferenceParams
   #   interface TextDocumentPositionParams
-  var param: dict<any>
-  param = lspserver.getTextDocPosition(true)
-  param.context = {includeDeclaration: true}
-  var reply = lspserver.rpc('textDocument/references', param)
+  ShowRequestedLocations(lspserver, peek, 'textDocument/references',
+			 {context: {includeDeclaration: true}},
+			 'No references found', 'Symbol References', cmdmods)
+enddef
 
-  # Result: Location[] | null
-  if reply->empty() || reply.result->empty()
-    util.WarnMsg('No references found')
-    return
-  endif
+# Send a request for a list of locations and show them
+def ShowRequestedLocations(lspserver: dict<any>, peek: bool, method: string,
+			   args: dict<any>, emptyMsg: string, title: string,
+			   cmdmods: string = '')
+  RequestLocations(lspserver, method, args, cmdmods, (result, error) => {
+    if !error->empty()
+      ProcessLspServerError(method, error)
+    endif
 
-  if lspserver.needOffsetEncoding
-    # Decode the position encoding in all the reference locations
-    reply.result->map((_, loc) => {
-      lspserver.decodeLocation(loc)
-      return loc
-    })
-  endif
+    # Result: Location[] | null
+    if result->empty()
+      util.WarnMsg(emptyMsg)
+      return
+    endif
 
-  symbol.ShowLocations(lspserver, reply.result, peek, 'Symbol References')
+    if lspserver.needOffsetEncoding
+      # Decode the position encoding in all the locations
+      result->map((_, loc) => {
+	lspserver.decodeLocation(loc)
+	return loc
+      })
+    endif
+
+    symbol.ShowLocations(lspserver, result, peek, title)
+  })
 enddef
 
 # send custom locations request
 def FindLocations(lspserver: dict<any>, peek: bool, method: string, args: dict<any>): void
-  var param: dict<any>
-  param = lspserver.getTextDocPosition(true)->extend(args)
-  var reply = lspserver.rpc(method, param)
-
-  # Result: Location[] | null
-  if reply->empty() || reply.result->empty()
-    util.WarnMsg('No location found')
-    return
-  endif
-
-  if lspserver.needOffsetEncoding
-    # Decode the position encoding in all the reference locations
-    reply.result->map((_, loc) => {
-      lspserver.decodeLocation(loc)
-      return loc
-    })
-  endif
-
-  symbol.ShowLocations(lspserver, reply.result, peek, 'Symbol Locations')
+  ShowRequestedLocations(lspserver, peek, method, args, 'No location found',
+			 'Symbol Locations')
 enddef
 
 # send a custom request to the server

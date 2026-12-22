@@ -1315,13 +1315,13 @@ export def LspInlayHintsComplete(arglead: string, cmdline: string, cursorPos: nu
 enddef
 
 # show symbol references
-export def ShowReferences(peek: bool)
+export def ShowReferences(peek: bool, cmdmods: string = '')
   var lspserver: dict<any> = buf.CurbufGetServerChecked('references')
   if lspserver->empty()
     return
   endif
 
-  lspserver.showReferences(peek)
+  lspserver.showReferences(peek, cmdmods)
 enddef
 
 # send custom locations request

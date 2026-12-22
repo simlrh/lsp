@@ -697,6 +697,23 @@ these commands is provided later in this section.
 Commands to navigate the codebase by jumping to definitions or listing all
 locations where a symbol is referenced.
 
+							*lsp-goto-async*
+These commands and the commands in |lsp-peek-cmds| send a request to the
+language server and return without waiting for the reply.  When the reply
+comes, it is used only if you are still at the same place.  It is ignored if
+you have moved the cursor, gone to another buffer or window, changed the mode
+or opened a popup menu in the meantime.  It is also ignored if you have used
+another one of these commands, which cancels the first request.
+|:LspSwitchSourceHeader| does wait for the reply.
+
+If the text has changed, for example because a formatter ran after saving the
+file, and the cursor is still on the same word, then the request is sent again.
+This is done only once, and not in Insert mode.
+
+A mapping, macro or script that does something after the jump has to wait
+until the cursor has moved.  Alternatively, use |CTRL-]| with 'tagfunc' set to
+"lsp#lsp#TagFunc", which waits for the reply.  See |lsp-tagfunc|.
+
 							*:LspGotoDeclaration*
 :[count]LspGotoDeclaration
 			Jumps to the declaration of the symbol under the
@@ -3099,11 +3116,15 @@ The returned dict has the following methods:
 		the received reply. In case of an error, an empty Dict is
 		returned.
 
-	rpc_a(method: string, params: any, Cbfunc: func): number
+	rpc_a(method: string, params: any, Cbfunc: func,
+	      opts: dict<any> = {}): number
 		Send an async RPC request message to the LSP server with a
 		callback function. Returns the LSP message id.  This id can be
 		used to cancel the RPC request (if needed).  Returns -1 on
 		error.
+		An error reply is displayed and passed to the callback
+		function.  If "handleError" in {opts} is false, then it is
+		only passed to the callback function.
 
 Some examples:
 

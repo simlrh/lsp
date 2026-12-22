@@ -2258,6 +2258,644 @@ def g:Test_ProcessDiagHandler_BufferNumber()
   :%bw!
 enddef
 
+# Run "Fn" with a stub language server that holds back its replies until
+# StubReply() is called.  Edits Xgoto.txt with the cursor on "two" and turns
+# off the "g:LSPTest" shortcut, so that rpc_a() is really asynchronous.
+var stubGotoCount = 0
+def WithHoldingServer(Fn: func(dict<any>))
+  if exepath('python3')->empty()
+    return
+  endif
+
+  stubGotoCount += 1
+  var ftype = $'lspstubgoto{stubGotoCount}'
+  var logfile = 'Xstub_goto.log'
+  delete(logfile)
+  g:LspAddServer([{
+    name: ftype,
+    filetype: ftype,
+    path: exepath('python3'),
+    args: ['stub_lspserver.py', logfile, '--hold']
+  }])
+
+  writefile(['one two three', 'four five six', 'seven eight nine'],
+	    'Xgoto.txt')
+  writefile(['alpha', 'beta gamma', 'delta'], 'Xgoto_target.txt')
+  :silent edit Xgoto.txt
+  &filetype = ftype
+  var lspserver = lsp.Server()
+  assert_true(lspserver.ready)
+  cursor(1, 5)
+  settagstack(winnr(), {items: []})
+  :messages clear
+
+  g:LSPTest = false
+  try
+    Fn(lspserver)
+  finally
+    g:LSPTest = true
+    popup_clear(true)
+    var job = lspserver.job
+    lspserver.stopServer()
+    WaitForJobExit(job)
+    :silent! :%bw!
+    for fname in [logfile, 'Xgoto.txt', 'Xgoto_target.txt']
+      delete(fname)
+    endfor
+  endtry
+enddef
+
+# A location in Xgoto_target.txt.  The line and column start at one.
+def StubLocation(lnum: number, col: number): dict<any>
+  var pos = {line: lnum - 1, character: col - 1}
+  return {uri: util.LspFileToUri('Xgoto_target.txt'),
+	  range: {start: pos, end: pos}}
+enddef
+
+# Have the stub server answer the request with index "request", and wait until
+# Vim has seen the reply.
+def StubReply(lspserver: dict<any>, request: number, reply: dict<any>)
+  lspserver.sendNotification('stub/reply', {request: request, reply: reply})
+  # The answer to this comes after the reply
+  lspserver.rpc('stub/unknown', {}, {handleError: false})
+  sleep 100m
+enddef
+
+# Messages the stub server received since it was started
+def StubLog(): list<dict<any>>
+  return 'Xstub_goto.log'->readfile()->map((_, line) => line->json_decode())
+enddef
+
+# Buffer name, line and column of the cursor
+def CursorPlace(): list<any>
+  return [bufname()->fnamemodify(':t'), line('.'), col('.')]
+enddef
+
+# :LspGotoDefinition doesn't wait for the reply
+def g:Test_Goto_Async()
+  WithHoldingServer((lspserver) => {
+    :LspGotoDefinition
+    assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+    assert_equal([], gettagstack().items)
+
+    StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+    assert_equal(['Xgoto_target.txt', 2, 6], CursorPlace())
+    var items = gettagstack().items
+    assert_equal(1, items->len())
+    assert_equal('two', items[0].tagname)
+    assert_equal([bufnr('Xgoto.txt'), 1, 5, 0], items[0].from)
+    :execute "normal! \<C-T>"
+    assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  })
+enddef
+
+# The request is for the text as it is now
+def g:Test_Goto_SendsPendingChanges()
+  WithHoldingServer((lspserver) => {
+    setline(1, 'changed two')
+    cursor(1, 9)
+    :LspGotoDefinition
+    StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+
+    var log = StubLog()
+    var methods = log->mapnew((_, msg) => msg.method)
+    var changeIdx = methods->index('textDocument/didChange')
+    assert_true(changeIdx != -1)
+    assert_true(changeIdx < methods->index('textDocument/definition'))
+    assert_match('^changed two\n',
+		 log[changeIdx].params.contentChanges[0].text)
+  })
+enddef
+
+# The command modifiers and the count belong to the command
+def g:Test_Goto_ModsAndCount()
+  WithHoldingServer((lspserver) => {
+    var locations = [StubLocation(1, 1), StubLocation(2, 6),
+		     StubLocation(3, 1)]
+    :vert :2LspGotoDefinition
+    assert_equal(1, winnr('$'))
+    StubReply(lspserver, 0, {result: locations})
+    assert_equal(['Xgoto_target.txt', 2, 6], CursorPlace())
+    assert_equal(2, winnr('$'))
+    assert_equal('row', winlayout()[0])
+    :close
+
+    :tab LspGotoTypeDef
+    StubReply(lspserver, 1, {result: locations[2]})
+    assert_equal(['Xgoto_target.txt', 3, 1], CursorPlace())
+    assert_equal(2, tabpagenr('$'))
+    :tabclose
+
+    :silent LspGotoDefinition
+    StubReply(lspserver, 2, {result: v:null})
+    :silent LspShowReferences
+    StubReply(lspserver, 3, {result: v:null})
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  })
+enddef
+
+# A reply is dropped when the user has gone on to something else
+def g:Test_Goto_StaleReply()
+  WithHoldingServer((lspserver) => {
+    var request = 0
+    var location = {result: StubLocation(2, 6)}
+
+    # Reply in the state left by "ChangeState".  Nothing may happen.
+    var Check = (what: string, ChangeState: func()) => {
+      cursor(1, 5)
+      :LspGotoDefinition
+      ChangeState()
+      var place = CursorPlace()
+      var winid = win_getid()
+      StubReply(lspserver, request, location)
+      request += 1
+      assert_equal(place, CursorPlace(), what)
+      assert_equal(winid, win_getid(), what)
+      assert_equal([], gettagstack().items, what)
+    }
+
+    Check('cursor moved', () => {
+      cursor(1, 6)
+    })
+    Check('other text at the cursor', () => {
+      setline(1, 'changed')
+    })
+    setline(1, 'one two three')
+    :silent write
+    Check('other window', () => {
+      :new
+    })
+    :bwipe!
+    Check('same buffer in another window', () => {
+      :split
+    })
+    :close
+    Check('other tab page', () => {
+      :tabnew
+    })
+    :bwipe!
+    Check('Visual mode', () => {
+      :normal! v
+    })
+    :execute "normal! \<Esc>"
+    Check('menu opened', () => {
+      popup_menu(['a', 'b'], {})
+    })
+    popup_clear(true)
+    Check('other buffer', () => {
+      :enew
+    })
+    :silent buffer Xgoto.txt
+    Check('buffer deleted', () => {
+      :new
+      :bwipe! Xgoto.txt
+    })
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  })
+enddef
+
+# Nor does it interrupt typing
+def g:Test_Goto_StaleReply_WhileTyping()
+  WithHoldingServer((lspserver) => {
+    var modes: list<string> = []
+    var request = 0
+    g:StubReplyNow = () => {
+      modes->add(mode(1))
+      StubReply(lspserver, request, {result: StubLocation(2, 6)})
+      request += 1
+      modes->add(bufname())
+    }
+    noremap! <F5> <Cmd>call g:StubReplyNow()<CR>
+    onoremap <F5> <Cmd>call g:StubReplyNow()<CR>
+
+    :LspGotoDefinition
+    feedkeys("i\<F5>\<Esc>", 'xt')
+    cursor(1, 5)
+    :LspGotoDefinition
+    feedkeys(":\<F5>\<Esc>", 'xt')
+    :LspGotoDefinition
+    feedkeys("d\<F5>\<Esc>", 'xt')
+    assert_equal(['i', 'Xgoto.txt', 'c', 'Xgoto.txt', 'no', 'Xgoto.txt'],
+		 modes)
+    assert_equal([], gettagstack().items)
+
+    unmap! <F5>
+    ounmap <F5>
+    unlet g:StubReplyNow
+  })
+enddef
+
+# Something that opens by itself, such as a hover popup, doesn't stop the jump
+def g:Test_Goto_InfoPopup()
+  WithHoldingServer((lspserver) => {
+    :LspGotoDefinition
+    popup_atcursor('info', {moved: 'any', filter: (_, _) => false})
+    popup_create('notice', {})
+    StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+    assert_equal(['Xgoto_target.txt', 2, 6], CursorPlace())
+  })
+enddef
+
+# A mapping can wait for the jump, also when it has more keys after that
+def g:Test_Goto_WaitInMapping()
+  WithHoldingServer((lspserver) => {
+    g:StubReplyNow = () => {
+      StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+    }
+    nnoremap <F5> <Cmd>LspGotoDefinition<CR><Cmd>call g:StubReplyNow()<CR>0
+    feedkeys("\<F5>", 'xt')
+    assert_equal(['Xgoto_target.txt', 2, 1], CursorPlace())
+
+    nunmap <F5>
+    unlet g:StubReplyNow
+  })
+enddef
+
+# A second request replaces the first
+def g:Test_Goto_SecondRequestReplacesFirst()
+  WithHoldingServer((lspserver) => {
+    :LspGotoDefinition
+    :LspGotoTypeDef
+    StubReply(lspserver, 0, {result: StubLocation(1, 1)})
+    assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+    StubReply(lspserver, 1, {result: StubLocation(2, 6)})
+    assert_equal(['Xgoto_target.txt', 2, 6], CursorPlace())
+    assert_equal(1, gettagstack().items->len())
+
+    var log = StubLog()
+    var first = log->copy()
+      ->filter((_, msg) => msg.method == 'textDocument/definition')[0]
+    var cancels = log->filter((_, msg) => msg.method == '$/cancelRequest')
+    assert_equal([{id: first.id}], cancels->mapnew((_, msg) => msg.params))
+
+    # An answered request isn't cancelled, and an older one can't jump when it
+    # is answered last.
+    :execute "normal! \<C-T>"
+    :LspGotoDefinition
+    :LspShowReferences
+    StubReply(lspserver, 3, {result: [StubLocation(1, 1)]})
+    assert_equal('quickfix', &buftype)
+    :lclose
+    StubReply(lspserver, 2, {result: StubLocation(1, 1)})
+    assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+    assert_equal(2, StubLog()
+      ->filter((_, msg) => msg.method == '$/cancelRequest')->len())
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  })
+enddef
+
+# An empty reply and an error both mean that there is no such symbol
+def g:Test_Goto_NotFound()
+  WithHoldingServer((lspserver) => {
+    var request = 0
+    for [cmd, what] in [['LspGotoDefinition', 'definition'],
+			['LspPeekDefinition', 'definition'],
+			['LspGotoDeclaration', 'declaration'],
+			['LspGotoTypeDef', 'type definition'],
+			['LspGotoImpl', 'implementation']]
+      for reply in [{result: v:null}, {result: []},
+		    {error: {code: -32603, message: 'broken'}}]
+	:messages clear
+	execute cmd
+	StubReply(lspserver, request, reply)
+	request += 1
+	assert_equal([$'Warn: symbol {what} is not found'],
+		     execute('messages')->split("\n")
+		     ->filter((_, line) => line =~ 'Warn:\|Error:'))
+	assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+	assert_equal([], gettagstack().items)
+      endfor
+    endfor
+  })
+enddef
+
+# The fallback to the tags file uses the count of the command
+def g:Test_Goto_DefinitionFallback()
+  WithHoldingServer((lspserver) => {
+    writefile(["two\tXgoto_target.txt\t1", "two\tXgoto_target.txt\t3"],
+	      'Xgoto_tags')
+    var save_tags = &tags
+    &tags = 'Xgoto_tags'
+    g:LspOptionsSet({definitionFallback: true})
+    nnoremap <F5> <Cmd>LspGotoDefinition<CR>
+
+    :execute "normal 2\<F5>"
+    StubReply(lspserver, 0, {result: v:null})
+    assert_equal(['Xgoto_target.txt', 3], CursorPlace()[ : 1])
+    assert_match('falling back to tags file', execute('messages'))
+
+    nunmap <F5>
+    g:LspOptionsSet({definitionFallback: false})
+    &tags = save_tags
+    delete('Xgoto_tags')
+  })
+enddef
+
+# Several locations, and references
+def g:Test_Goto_LocationLists()
+  WithHoldingServer((lspserver) => {
+    var locations = [StubLocation(1, 1), StubLocation(2, 6)]
+    var request = 0
+    for [cmd, title] in [
+	['LspGotoDefinition', 'Definitions'],
+	['LspShowReferences', 'Symbol References'],
+	[$'call LspFindLocations("{lspserver.name}", v:false, "stub/locations")',
+	 'Symbol Locations']]
+      execute cmd
+      assert_equal(1, winnr('$'))
+      StubReply(lspserver, request, {result: locations})
+      assert_equal('quickfix', &buftype, cmd)
+      assert_equal(title, getloclist(0, {title: 0}).title)
+      assert_equal([[1, 1], [2, 6]],
+		   getloclist(0)->mapnew((_, item) => [item.lnum, item.col]))
+      :lclose
+
+      execute cmd
+      cursor(2, 1)
+      StubReply(lspserver, request + 1, {result: locations})
+      assert_equal(1, winnr('$'), cmd)
+      cursor(1, 5)
+      request += 2
+    endfor
+
+    :messages clear
+    :LspShowReferences
+    StubReply(lspserver, request, {error: {code: -32603, message: 'broken'}})
+    assert_match('Error: request textDocument/references failed (broken.*'
+		 .. 'Warn: No references found', execute('messages'))
+  })
+enddef
+
+# A reply that comes while Vim waits for another one is used afterwards, not in
+# the middle of whatever is waiting
+def g:Test_Goto_ReplyDuringBlockingRequest()
+  WithHoldingServer((lspserver) => {
+    :LspGotoDefinition
+    lspserver.sendNotification('stub/reply',
+	{request: 0, reply: {result: StubLocation(2, 6)}})
+    lspserver.rpc('stub/unknown', {}, {handleError: false})
+    assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+    g:WaitForAssert(() => assert_equal(['Xgoto_target.txt', 2, 6],
+				       CursorPlace()))
+  })
+enddef
+
+# A request is cancelled only in the server process it was sent to
+def g:Test_Goto_PendingWhenServerRestarts()
+  WithHoldingServer((lspserver) => {
+    :LspGotoDefinition
+    var job = lspserver.job
+    :LspServer restart
+    assert_equal(0, WaitForJobExit(job))
+    g:WaitForAssert(() => assert_true(lspserver.ready
+				      && lspserver.job != job))
+    :messages clear
+    :LspGotoDefinition
+    StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+    assert_equal(['Xgoto_target.txt', 2, 6], CursorPlace())
+    assert_equal(0, StubLog()
+      ->filter((_, msg) => msg.method == '$/cancelRequest')->len())
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  })
+enddef
+
+# A failed jump is reported, and so is a server that isn't there
+def g:Test_Goto_Failure()
+  WithHoldingServer((lspserver) => {
+    augroup XgotoFail
+      autocmd BufReadPre Xgoto_target.txt throw 'no entry'
+    augroup END
+    :LspGotoDefinition
+    StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+    assert_match('Error detected while processing .*Xgoto_target.txt.*no entry',
+		 execute('messages')->substitute("\n", ' ', 'g'))
+    v:errmsg = ''
+    autocmd! XgotoFail
+    augroup! XgotoFail
+  })
+
+  WithHoldingServer((lspserver) => {
+    lspserver.job->job_stop('kill')
+    WaitForJobExit(lspserver.job)
+    :messages clear
+    lspserver.gotoDefinition(false, '', 0)
+    assert_match('Warn: symbol definition is not found', execute('messages'))
+  })
+enddef
+
+# When only the text has changed, the request is sent again, once
+def g:Test_Goto_TextChanged()
+  WithHoldingServer((lspserver) => {
+    var Requests = () => StubLog()
+      ->filter((_, msg) => msg.method == 'textDocument/definition')
+      ->map((_, msg) => msg.params.position)
+
+    # A formatter changes another line
+    :LspGotoDefinition
+    setline(3, 'formatted')
+    StubReply(lspserver, 0, {result: StubLocation(1, 1)})
+    assert_equal(['Xgoto.txt', 1, 5], CursorPlace())
+    assert_equal(2, Requests()->len())
+    StubReply(lspserver, 1, {result: StubLocation(2, 6)})
+    assert_equal(['Xgoto_target.txt', 2, 6], CursorPlace())
+    assert_equal([bufnr('Xgoto.txt'), 1, 5, 0], gettagstack().items[0].from)
+    :execute "normal! \<C-T>"
+    settagstack(winnr(), {items: []})
+
+    # It moves the word, and the cursor with it
+    :LspGotoDefinition
+    append(0, 'inserted')
+    setline(2, '  one two three')
+    cursor(2, 7)
+    StubReply(lspserver, 2, {result: StubLocation(1, 1)})
+    assert_equal({line: 1, character: 6}, Requests()[-1])
+    StubReply(lspserver, 3, {result: StubLocation(3, 1)})
+    assert_equal(['Xgoto_target.txt', 3, 1], CursorPlace())
+    :execute "normal! \<C-T>"
+    settagstack(winnr(), {items: []})
+
+    # The text changes twice
+    :LspGotoDefinition
+    setline(3, 'once')
+    StubReply(lspserver, 4, {result: StubLocation(1, 1)})
+    setline(3, 'twice')
+    StubReply(lspserver, 5, {result: StubLocation(1, 1)})
+    assert_equal(['Xgoto.txt', 2, 7], CursorPlace())
+    assert_equal(6, Requests()->len())
+
+    # The repeated request can be replaced too
+    :LspGotoDefinition
+    setline(3, 'three')
+    StubReply(lspserver, 6, {result: StubLocation(1, 1)})
+    :LspGotoDefinition
+    StubReply(lspserver, 7, {result: StubLocation(1, 1)})
+    assert_equal(['Xgoto.txt', 2, 7], CursorPlace())
+    assert_equal(1, StubLog()
+      ->filter((_, msg) => msg.method == '$/cancelRequest')->len())
+    assert_equal([], gettagstack().items)
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  })
+enddef
+
+# In Insert mode the user changed the text
+def g:Test_Goto_TextChanged_InsertMode()
+  WithHoldingServer((lspserver) => {
+    var places: list<any> = []
+    g:StubReplyNow = () => {
+      setline(3, 'typed')
+      StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+      places->add([mode(1)] + CursorPlace())
+    }
+    inoremap <F5> <Cmd>LspGotoDefinition<CR><Cmd>call g:StubReplyNow()<CR>
+    feedkeys("i\<F5>\<Esc>", 'xt')
+    assert_equal([['i', 'Xgoto.txt', 1, 5]], places)
+    assert_equal(1, StubLog()
+      ->filter((_, msg) => msg.method == 'textDocument/definition')->len())
+
+    iunmap <F5>
+    unlet g:StubReplyNow
+  })
+enddef
+
+# CTRL-O goes back to Insert mode before the reply comes
+def g:Test_Goto_InsertModeCtrlO()
+  WithHoldingServer((lspserver) => {
+    var places: list<any> = []
+    g:StubReplyNow = () => {
+      places->add(mode(1))
+      StubReply(lspserver, 0, {result: StubLocation(2, 6)})
+      places->add(CursorPlace())
+    }
+    inoremap <F5> <C-O>:LspGotoDefinition<CR><Cmd>call g:StubReplyNow()<CR>
+    feedkeys("i\<F5>\<Esc>", 'xt')
+    assert_equal(['i', ['Xgoto_target.txt', 2, 6]], places)
+
+    iunmap <F5>
+    unlet g:StubReplyNow
+  })
+enddef
+
+# Run "Fn" with the number of a terminal buffer, in which another Vim edits
+# Xgoto.txt with a stub language server.  This is for what doesn't work in a
+# test function: waiting for a key, and errors outside of a :try.
+# "lines" is executed in that Vim.  It can use Reply(), which answers the first
+# request, and Record(), which adds the state to the list from GotoVimState().
+def WithGotoVim(lines: list<string>, Fn: func(number))
+  if exepath('python3')->empty() || !has('terminal')
+    return
+  endif
+
+  var script =<< trim END
+    vim9script
+    set nocompatible hidden noswapfile
+    source ../plugin/lsp.vim
+    g:LspEnable()
+    g:LspAddServer([{name: 'stub', filetype: 'lspstubvim',
+      path: exepath('python3'),
+      args: ['stub_lspserver.py', 'Xstub_goto.log', '--hold']}])
+    edit Xgoto.txt
+    set filetype=lspstubvim
+    cursor(1, 5)
+    var target = lsp#util#LspFileToUri('Xgoto_target.txt')
+    g:events = []
+
+    def Reply()
+      var pos = {line: 1, character: 5}
+      lsp#lsp#Server().sendNotification('stub/reply', {request: 0,
+	reply: {result: {uri: target, range: {start: pos, end: pos}}}})
+    enddef
+
+    def Record()
+      writefile([[mode(1), bufname()->fnamemodify(':t'), line('.'), col('.'),
+	g:events, execute('messages')]->json_encode()], 'Xgoto_state', 'a')
+    enddef
+
+    timer_start(50, (timer) => {
+      if g:LspServerReady()
+	timer_stop(timer)
+	writefile([], 'Xgoto_state')
+      endif
+    }, {repeat: -1})
+  END
+  writefile(script + lines, 'Xgoto_vim.vim')
+  writefile(['one two three', 'four five six'], 'Xgoto.txt')
+  writefile(['alpha', 'beta gamma'], 'Xgoto_target.txt')
+  delete('Xgoto_state')
+
+  var bnr = term_start([v:progpath, '-u', 'NONE', '-i', 'NONE', '-S',
+			'Xgoto_vim.vim'], {term_rows: 15, term_cols: 70})
+  g:WaitForAssert(() => assert_true(filereadable('Xgoto_state')))
+  Fn(bnr)
+
+  term_sendkeys(bnr, "\<CR>:qa!\<CR>")
+  g:WaitForAssert(() => assert_equal('finished', term_getstatus(bnr)))
+  :%bw!
+  for fname in ['Xgoto_vim.vim', 'Xgoto_state', 'Xgoto.txt',
+		'Xgoto_target.txt', 'Xstub_goto.log']
+    delete(fname)
+  endfor
+enddef
+
+def GotoVimState(): list<any>
+  return 'Xgoto_state'->readfile()->map((_, line) => line->json_decode())
+enddef
+
+# A reply that comes during a hit-enter prompt is used after it
+def g:Test_Goto_HitEnterPrompt()
+  var lines =<< trim END
+    def g:Goto()
+      :LspGotoDefinition
+      timer_start(200, (_) => Reply())
+      timer_start(600, (_) => Record())
+      echo "one\ntwo\nthree\nfour"
+    enddef
+    autocmd BufEnter Xgoto_target.txt timer_start(100, (_) => Record())
+  END
+  WithGotoVim(lines, (bnr) => {
+    term_sendkeys(bnr, ":call Goto()\<CR>")
+    g:WaitForAssert(() => assert_equal([['r', 'Xgoto.txt', 1, 5]],
+			  GotoVimState()->map((_, state) => state[ : 3])))
+    term_sendkeys(bnr, "\<CR>")
+    g:WaitForAssert(() => assert_equal(['n', 'Xgoto_target.txt', 2, 6],
+				       GotoVimState()->get(1, [])[ : 3]))
+  })
+enddef
+
+# An error in an autocommand for the opened file doesn't abort the jump
+def g:Test_Goto_AutocmdError()
+  # In Vim9 script an error always stops the autocommands that follow
+  var autocmds =<< trim END
+    autocmd BufReadPost Xgoto_target.txt call NoSuchFunction()
+    autocmd BufReadPost Xgoto_target.txt call add(g:events, 'read')
+    autocmd BufEnter Xgoto_target.txt call add(g:events, 'enter')
+  END
+  writefile(autocmds, 'Xgoto_autocmds.vim')
+  var lines =<< trim END
+    source Xgoto_autocmds.vim
+    def g:Goto()
+      :LspGotoDefinition
+      Reply()
+    enddef
+    command Record Record()
+  END
+  WithGotoVim(lines, (bnr) => {
+    term_sendkeys(bnr, ":call Goto()\<CR>")
+    g:WaitForAssert(() => assert_match('E117:', range(1, 15)
+      ->mapnew((_, lnum) => bnr->term_getline(lnum))->join()))
+    # The error can cause a hit-enter prompt
+    term_sendkeys(bnr, "\<Esc>:Record\<CR>")
+    g:WaitForAssert(() => assert_equal(1, GotoVimState()->len()))
+    var state = GotoVimState()->get(0, [])
+    assert_equal(['Xgoto_target.txt', 2, 6, ['read', 'enter']], state[1 : 4])
+    # The user can see where the error is
+    assert_match('Error detected while processing .*BufRead.*E117: '
+		 .. 'Unknown function: NoSuchFunction',
+		 state[5]->substitute("\n", ' ', 'g'))
+  })
+  delete('Xgoto_autocmds.vim')
+enddef
+
 # Only here to because the test runner needs it
 def g:StartLangServer(): bool
   return true
