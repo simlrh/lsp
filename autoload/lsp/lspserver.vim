@@ -89,6 +89,15 @@ def Exit_cb(lspserver: dict<any>, job: job, status: number): void
   lspserver.pendingPullBufnrs = {}
   lspserver.running = false
   lspserver.ready = false
+
+  if exists('#User#LspServerExited')
+    g:LspServerExitedContext = {
+      server: lspserver.name,
+      status: status,
+      bufnrs: buf.BufGetServerBufnrs(lspserver)
+    }
+    doautocmd <nomodeline> User LspServerExited
+  endif
 enddef
 
 # Start a LSP server

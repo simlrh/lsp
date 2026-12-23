@@ -1859,6 +1859,62 @@ def g:Test_ServerExit_Unexpected()
   delete(logfile)
 enddef
 
+# The LspServerExited autocommand is fired when a server exits unexpectedly,
+# with the buffers attached to it, and not when it is stopped
+def g:Test_LspServerExited_Autocmd()
+  if exepath('python3')->empty()
+    return
+  endif
+
+  g:exitEvents = []
+  augroup LspServerExitedTest
+    autocmd!
+    autocmd User LspServerExited g:exitEvents->add(g:LspServerExitedContext->copy())
+  augroup END
+
+  var logfile = 'Xstub_stop.log'
+  var other = MakeTestLspServer([])
+  var lspserver = StartStubServer(logfile)
+  :new Xexited1.txt
+  var first = bufnr()
+  :new Xexited2.txt
+  var second = bufnr()
+  :new Xexited3.txt
+  var third = bufnr()
+  buf.BufLspServerSet(first, lspserver)
+  buf.BufLspServerSet(second, other)
+  buf.BufLspServerSet(second, lspserver)
+  buf.BufLspServerSet(third, other)
+
+  lspserver.job->job_stop('kill')
+  WaitForJobExit(lspserver.job)
+  sleep 50m
+
+  assert_equal(1, g:exitEvents->len())
+  assert_equal('stub', g:exitEvents[0].server)
+  assert_equal(lspserver.job->job_info().exitval, g:exitEvents[0].status)
+  assert_equal([first, second], g:exitEvents[0].bufnrs->sort('n'))
+
+  # Stopping it on purpose
+  lspserver.startServer(first)
+  assert_true(lspserver.ready)
+  lspserver.stopServer()
+  assert_equal(0, WaitForJobExit(lspserver.job))
+  sleep 50m
+  assert_equal(1, g:exitEvents->len())
+
+  buf.BufLspServerRemove(first, lspserver)
+  buf.BufLspServerRemove(second, lspserver)
+  buf.BufLspServerRemove(second, other)
+  buf.BufLspServerRemove(third, other)
+  augroup LspServerExitedTest
+    autocmd!
+  augroup END
+  unlet g:exitEvents g:LspServerExitedContext
+  :%bw!
+  delete(logfile)
+enddef
+
 # ":LspServer restart" starts the server again after it has exited and
 # ":LspServer stop" removes the symbol highlights
 def g:Test_RestartServer()

@@ -2804,6 +2804,33 @@ LspDetached			A |User| autocommand fired when a buffer is
 				  }
 <
 
+							*LspServerExited*
+LspServerExited			A |User| autocommand fired when a language
+				server exits unexpectedly, for example because
+				it crashed.  The buffers are still attached to
+				the server.  It isn't fired when the server is
+				stopped or restarted with |:LspServer|; see
+				|LspDetached| for that.
+
+							*g:LspServerExitedContext*
+				The details are available in the
+				|g:LspServerExitedContext| global variable as
+				a Dictionary with the following items:
+
+				  server	name of the language server
+				  status	exit status of the server
+				  bufnrs	|List| of the buffer numbers
+						attached to the server.
+
+				Example: >
+
+				  autocmd User LspServerExited {
+				    var ctx = get(g:, 'LspServerExitedContext', {})
+				    echom $'{ctx->get("server", "")} exited '
+						.. $'({ctx->get("status", -1)})'
+				  }
+<
+
 							*LspDiagsUpdated*
 LspDiagsUpdated			A |User| autocommand invoked when new
 				diagnostics are received from the language
