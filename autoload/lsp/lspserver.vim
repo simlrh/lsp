@@ -961,7 +961,7 @@ def PullDiagnostics(lspserver: dict<any>, bnr: number)
     if items->empty() && waitForInitialProgress
       return
     endif
-    diag.DiagNotification(lspserver, uri, items, 'pull')
+    diag.DiagNotification(lspserver, uri, items, 'pull', report)
   elseif reportKind != 'unchanged'
     util.WarnMsg($'Unsupported diagnostic report kind "{reportKind}"')
   endif
@@ -2936,15 +2936,15 @@ def GetUniqueServerId(): number
   return UniqueServerIdCounter
 enddef
 
-# Returns true if "Fn" can be called with two arguments.  This is not known, and
-# false is returned, if Vim doesn't support getting the arity of a function.
-def AcceptsTwoArgs(Fn: func): bool
+# Returns how many of its three arguments to give to the "processDiagHandler"
+# function "Fn".  This is not known, and 1 is returned, if Vim doesn't support
+# getting the arity of a function.
+export def DiagHandlerArgs(Fn: func): number
   if Fn == null_function || !has('patch-9.1.0547')
-    return false
+    return 1
   endif
   var arity: dict<any> = Fn->get('arity')
-  return arity.required <= 2
-      && (arity.varargs || arity.required + arity.optional >= 2)
+  return arity.varargs ? 3 : min([arity.required + arity.optional, 3])
 enddef
 
 export def NewLspServer(serverParams: dict<any>): dict<any>
@@ -2980,7 +2980,7 @@ export def NewLspServer(serverParams: dict<any>): dict<any>
     peekSymbolFilePopup: -1,
     peekSymbolPopup: -1,
     processDiagHandler: serverParams.processDiagHandler,
-    processDiagHandlerWantsBufnr: AcceptsTwoArgs(serverParams.processDiagHandler),
+    processDiagHandlerArgs: DiagHandlerArgs(serverParams.processDiagHandler),
     diagnosticResultIds: {},
     diagnosticPullTimer: -1,
     pendingPullBufnrs: {},

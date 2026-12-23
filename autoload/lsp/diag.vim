@@ -462,8 +462,8 @@ enddef
 
 # process a diagnostic notification message from the LSP server
 # Notification: textDocument/publishDiagnostics
-# Param: PublishDiagnosticsParams
-export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<dict<any>>, sync_kind: string): void
+# Param: PublishDiagnosticsParams, or the DocumentDiagnosticReport for a pull
+export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<dict<any>>, sync_kind: string, params: dict<any> = {}): void
   # Diagnostics are disabled for this server?
   if !lspserver.featureEnabled('diagnostics')
     return
@@ -487,10 +487,11 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
     # all of them.  It may also change the list.
     newDiags = diags_arg->copy()
     DecodeDiags(lspserver, bnr, newDiags)
-    newDiags = lspserver.processDiagHandlerWantsBufnr
-	? lspserver.processDiagHandler(newDiags, bnr)
-	: lspserver.processDiagHandler(newDiags)
-    newDiags = LimitDiags(newDiags)
+    var args: list<any> = [newDiags, bnr, params]
+    newDiags = lspserver.processDiagHandler
+		  ->call(args->slice(0, lspserver.processDiagHandlerArgs))
+    # A copy, as the handler may keep its list and add to it
+    newDiags = LimitDiags(newDiags)->copy()
   else
     newDiags = LimitDiags(diags_arg)
     DecodeDiags(lspserver, bnr, newDiags)

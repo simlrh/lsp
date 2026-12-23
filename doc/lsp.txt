@@ -520,8 +520,16 @@ Additionally the following configurations can be made:
 			number of the buffer that the diagnostics are for
 			(this needs Vim 9.1.0547).  This includes a function
 			whose second argument is optional and one with a
-			variable number of arguments.  The following example
-			will remove all but errors and warnings: >
+			variable number of arguments.  A third argument is
+			the |Dict| that the diagnostics came in: the
+			parameters of "textDocument/publishDiagnostics", or
+			the report if the diagnostics were pulled.  Use it for
+			fields that a server adds, for example to say that the
+			diagnostics are in addition to earlier ones.  The
+			character offsets in it may not be converted.  Do not
+			change it, or diagnostics returned earlier.  The
+			following example will remove all but errors and
+			warnings: >
 
 		vim9script
 		g:LspAddServer([{

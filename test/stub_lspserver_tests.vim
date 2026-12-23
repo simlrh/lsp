@@ -2370,6 +2370,61 @@ def g:Test_ProcessDiagHandler_BufferNumber()
   :%bw!
 enddef
 
+# processDiagHandler gets what the diagnostics came in if it takes a third
+# argument
+def g:Test_ProcessDiagHandler_Params()
+  g:LspOptionsSet({autoHighlightDiags: false})
+  silent! edit XdiagHandlerParams.c
+  setline(1, 'abc')
+  var diags = [{range: {start: {line: 0, character: 0},
+			end: {line: 0, character: 1}},
+		severity: 1, message: 'one'}]
+  var params = {uri: util.LspBufnrToUri(bufnr()), version: 7,
+		diagnostics: diags, extra: 'yes'}
+
+  var calls: list<any> = []
+  var kept: list<dict<any>> = []
+  var diagHandlers = [
+    (d, bnr) => {
+      calls->add([bnr])
+      return d
+    },
+    (d, bnr, p) => {
+      calls->add([bnr, p.version, p->get('extra')])
+      # Such as for a server that sends only what is new
+      kept = kept + d
+      return kept
+    },
+    (d, ...rest) => {
+      calls->add([rest[0], rest[1].version, rest->len()])
+      return d
+    }
+  ]
+  for Handler in diagHandlers
+    var lspserver = MakeTestLspServer([])
+    lspserver.featureEnabled = (_) => true
+    lspserver.processDiagHandler = Handler
+    lspserver.processDiagHandlerArgs = lserver.DiagHandlerArgs(Handler)
+    handlers.ProcessNotif(lspserver, {
+      method: 'textDocument/publishDiagnostics', params: params->deepcopy()})
+    if Handler == diagHandlers[1] && has('patch-9.1.0547')
+      params.diagnostics[0].message = 'two'
+      handlers.ProcessNotif(lspserver, {
+	method: 'textDocument/publishDiagnostics', params: params->deepcopy()})
+      assert_equal(['one', 'two'], diag.GetDiagsByLine(bufnr(), 1, lspserver)
+				      ->mapnew((_, d) => d.message))
+      calls->remove(-1)
+    endif
+    diag.DiagRemoveFile(bufnr())
+  endfor
+  if has('patch-9.1.0547')
+    assert_equal([[bufnr()], [bufnr(), 7, 'yes'], [bufnr(), 7, 2]], calls)
+  endif
+
+  ClearBufferDiagnostics()
+  :%bw!
+enddef
+
 # Run "Fn" with a stub language server that holds back its replies until
 # StubReply() is called.  Edits Xgoto.txt with the cursor on "two" and turns
 # off the "g:LSPTest" shortcut, so that rpc_a() is really asynchronous.
@@ -3747,7 +3802,7 @@ def MakeDiagServer(fname: string, maxDiags: number,
   var lspserver = MakeTestLspServer([])
   lspserver.featureEnabled = (_) => true
   lspserver.processDiagHandler = Handler
-  lspserver.processDiagHandlerWantsBufnr = false
+  lspserver.processDiagHandlerArgs = 1
   return lspserver
 enddef
 

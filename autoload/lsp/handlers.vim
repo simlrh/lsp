@@ -15,7 +15,7 @@ import './protocol.vim'
 # Param: PublishDiagnosticsParams
 def ProcessDiagNotif(lspserver: dict<any>, reply: dict<any>): void
   var params = reply.params
-  diag.DiagNotification(lspserver, params.uri, params.diagnostics, 'push')
+  diag.DiagNotification(lspserver, params.uri, params.diagnostics, 'push', params)
 enddef
 
 # Convert LSP message type to a string
