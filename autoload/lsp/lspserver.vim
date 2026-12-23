@@ -475,8 +475,6 @@ def SendNotification(lspserver: dict<any>, method: string, params: any = {})
   lspserver.sendMessage(notif)
 enddef
 
-const LSP_ERROR_REQUEST_CANCELLED = -32800
-
 const lsp_errmsg_map: dict<string> = {
   -32001: 'UnknownErrorCode',
   -32002: 'ServerNotInitialized',
@@ -500,7 +498,7 @@ enddef
 def ProcessLspServerError(method: string, responseError: dict<any>)
   # request failed
 
-  if responseError.code == LSP_ERROR_REQUEST_CANCELLED
+  if responseError.code == protocol.ErrorCodeRequestCancelled
     # if the request is canceled, silently return.
     return
   endif
@@ -1121,8 +1119,12 @@ def GetCompletion(lspserver: dict<any>, triggerKind_arg: number, triggerChar: st
     params.context.triggerCharacter = triggerChar
   endif
 
-  lspserver.rpc_a('textDocument/completion', params,
-			(_, reply, error) => completion.CompletionReply(lspserver, reply, error))
+  # An error in the reply for a request that isn't needed anymore must not be
+  # displayed, CompletionReply() takes care of that.
+  var req = completion.NewCompletionRequest(lspserver)
+  req.id = lspserver.rpc_a('textDocument/completion', params,
+    (_, reply, error) => completion.CompletionReply(lspserver, reply, error, req),
+    {handleError: false})
 enddef
 
 # Get lazy properties for a completion item.

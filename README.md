@@ -137,6 +137,7 @@ call LspOptionsSet(#{
         \   diagVirtualTextAlign: 'above',
         \   diagVirtualTextWrap: 'default',
         \   noNewlineInCompletion: v:false,
+        \   maxCompletionItems: 1000,
         \   maxDiagnostics: 200,
         \   omniComplete: v:null,
         \   omniCompleteAllowBare: v:false,

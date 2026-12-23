@@ -42,6 +42,63 @@ var defaultKinds: dict<string> = {
   'Buffer':         'B',
 }
 
+# LSP completion item kind names
+const completionKindNames: list<string> = [
+  '',
+  'Text',
+  'Method',
+  'Function',
+  'Constructor',
+  'Field',
+  'Variable',
+  'Class',
+  'Interface',
+  'Module',
+  'Property',
+  'Unit',
+  'Value',
+  'Enum',
+  'Keyword',
+  'Snippet',
+  'Color',
+  'File',
+  'Reference',
+  'Folder',
+  'EnumMember',
+  'Constant',
+  'Struct',
+  'Event',
+  'Operator',
+  'TypeParameter',
+  'Buffer',
+]
+
+# When typing on before the reply comes, how long (in milliseconds) a request can
+# be replaced by one for the longer word, which can have a much smaller reply.
+# After that wait for the reply, so that there will be a menu.
+const REPLACE_REQUEST_TIME = 100
+
+# The same for a server that has sent a reply with more than LARGE_REPLY_ITEMS
+# items.  Vim can't do anything else while it decodes one.
+const REPLACE_LARGE_REQUEST_TIME = 300
+const LARGE_REPLY_ITEMS = 5000
+
+# How long (in milliseconds) to wait for a reply before trying again with the next
+# letter.
+const REPLY_TIMEOUT = 3000
+
+# With more items than this in a reply, handle keys that were typed while Vim
+# decoded it, before making the menu.
+const DEFER_REPLY_ITEMS = 1000
+
+# The last completion request.  There is only one for all the servers, as there
+# is only one cursor.  See NewCompletionRequest().
+var lastRequest: dict<any> = {}
+
+# The last completion menu, if it doesn't have all the items.  See
+# RefillCompletionMenu().
+var cutMenu: dict<any> = {}
+
 # Returns true if omni-completion is enabled for filetype "ftype".
 # Otherwise, returns false.
 def LspOmniComplEnabled(ftype: string): bool
@@ -55,47 +112,16 @@ enddef
 
 # Map LSP complete item kind to a character
 export def LspCompleteItemKindChar(kind: number): string
-  var kindMap: list<string> = [
-    '',
-    'Text',
-    'Method',
-    'Function',
-    'Constructor',
-    'Field',
-    'Variable',
-    'Class',
-    'Interface',
-    'Module',
-    'Property',
-    'Unit',
-    'Value',
-    'Enum',
-    'Keyword',
-    'Snippet',
-    'Color',
-    'File',
-    'Reference',
-    'Folder',
-    'EnumMember',
-    'Constant',
-    'Struct',
-    'Event',
-    'Operator',
-    'TypeParameter',
-    'Buffer'
-  ]
-
   if kind > 26
     return ''
   endif
 
-  var kindName = kindMap[kind]
+  var kindName = completionKindNames[kind]
   var kindValue = defaultKinds[kindName]
 
-  var lspOpts = opt.lspOptions
-  if lspOpts.customCompletionKinds &&
-      lspOpts.completionKinds->has_key(kindName)
-    kindValue = lspOpts.completionKinds[kindName]
+  if opt.lspOptions.customCompletionKinds &&
+      opt.lspOptions.completionKinds->has_key(kindName)
+    kindValue = opt.lspOptions.completionKinds[kindName]
   endif
 
   return kindValue
@@ -257,7 +283,8 @@ enddef
 # For InsertReplaceEdit, compute the replace-only tail length that should be
 # deleted after accepting the completion item.
 def GetInsertReplaceTailDeleteChars(bnr: number, cItem: dict<any>,
-                                    curLine: number): number
+                                    curLine: number,
+                                    charIdxs: dict<number> = {}): number
   if !cItem->has_key('textEdit') || cItem.textEdit->type() != v:t_dict
     return 0
   endif
@@ -283,8 +310,8 @@ def GetInsertReplaceTailDeleteChars(bnr: number, cItem: dict<any>,
     return 0
   endif
 
-  var insertEndCol = util.GetCharIdxWithoutCompChar(bnr, insertEnd)
-  var replaceEndCol = util.GetCharIdxWithoutCompChar(bnr, replaceEnd)
+  var insertEndCol = GetCompletionCharIdx(bnr, insertEnd, charIdxs)
+  var replaceEndCol = GetCompletionCharIdx(bnr, replaceEnd, charIdxs)
   return max([0, replaceEndCol - insertEndCol])
 enddef
 
@@ -351,47 +378,34 @@ def CompletionFromBuffer(items: list<dict<any>>)
   endfor
 enddef
 
-# Honor CompletionItem.preselect by promoting the first matching item to the
-# front while preserving relative order for the rest.
-def PromotePreselectedCompletionItem(completeItems: list<dict<any>>)
-  if completeItems->len() <= 1
-    return
+# Return the index of the character at "pos", ignoring composing characters.  Most
+# of the items in a reply are for the same position, "charIdxs" has the ones that
+# are known.
+def GetCompletionCharIdx(bnr: number, pos: dict<any>,
+			 charIdxs: dict<number>): number
+  var key = $'{pos.line},{pos.character}'
+  if !charIdxs->has_key(key)
+    charIdxs[key] = util.GetCharIdxWithoutCompChar(bnr, pos)
   endif
-
-  var preselIdx = -1
-  for idx in range(completeItems->len())
-    var citem = completeItems[idx]
-    if !citem->has_key('user_data')
-      continue
-    endif
-
-    var userData = citem.user_data
-    if userData->type() == v:t_dict && userData->get('preselect', false)
-      preselIdx = idx
-      break
-    endif
-  endfor
-
-  if preselIdx > 0
-    completeItems->insert(completeItems->remove(preselIdx), 0)
-  endif
+  return charIdxs[key]
 enddef
 
-# Derive completion insert word and InsertReplace tail-delete length.
-def GetCompletionWordAndTailDelete(item: dict<any>, matcher: number,
-                                  prefix: string, starttext: string,
-                                  start_idx: number, chcol: number,
-                                  curLine: number): list<any>
-  var word = item->get('insertText', item->get('label', ''))
-  var tailDeleteChars = 0
+# Return the text of a completion item, not looking at "textEdit".  Some servers
+# use null for a missing value.
+def GetCompletionText(item: dict<any>): string
+  var text = item->get('insertText', null)
+  return text->type() == v:t_string ? text : item->get('label', '')
+enddef
+
+# Derive the text to insert for a completion item with a "textEdit".
+def GetCompletionWord(item: dict<any>, prefix: string,
+		      starttext: string, start_idx: number,
+		      chcol: number, charIdxs: dict<number>): string
+  var word = GetCompletionText(item)
 
   # TODO: Add proper support for item.textEdit.newText and item.textEdit.range.
   # Keep in mind that item.textEdit.range can start way before the typed
   # keyword.
-  if !item->has_key('textEdit') || matcher == opt.COMPLETIONMATCHER_FUZZY
-    return [word, tailDeleteChars]
-  endif
-
   var start_charcol: number
   if !prefix->empty()
     start_charcol = charidx(starttext, start_idx) + 1
@@ -401,7 +415,7 @@ def GetCompletionWordAndTailDelete(item: dict<any>, matcher: number,
 
   var textEdit = item.textEdit
   if textEdit->type() != v:t_dict
-    return [word, tailDeleteChars]
+    return word
   endif
 
   var textEditRange: dict<any> = {}
@@ -411,13 +425,9 @@ def GetCompletionWordAndTailDelete(item: dict<any>, matcher: number,
     textEditRange = textEdit.insert
   endif
 
-  # For InsertReplaceEdit, remove the replace-only tail after accepting the
-  # completion item.
-  tailDeleteChars = GetInsertReplaceTailDeleteChars(bufnr(), item, curLine)
-
   if textEdit->has_key('newText') && textEditRange->has_key('start')
     var textEditStartCol =
-      util.GetCharIdxWithoutCompChar(bufnr(), textEditRange.start)
+      GetCompletionCharIdx(bufnr(), textEditRange.start, charIdxs)
     if textEditStartCol != start_charcol
       var offset = max([0, start_charcol - textEditStartCol - 1])
       word = textEdit.newText[offset : ]
@@ -426,38 +436,80 @@ def GetCompletionWordAndTailDelete(item: dict<any>, matcher: number,
     endif
   endif
 
-  return [word, tailDeleteChars]
+  return word
 enddef
 
-# Return true when item passes prefix filtering for the configured matcher.
-def CompletionItemPrefixMatched(item: dict<any>, word: string, prefix: string,
-                               matcher: number): bool
+# Return the completion items which match "prefix".  With
+# COMPLETIONMATCHER_ICASE it must be in lowercase.  There can be thousands of
+# items, so don't build the menu items to find out, and don't use more function
+# calls than needed.
+# The server has already filtered the snippets, include them all if
+# "allSnippets" is true.
+def FilterCompletionItems(items: list<dict<any>>, matcher: number,
+			  prefix: string, starttext: string, start_idx: number,
+			  chcol: number, charIdxs: dict<number>,
+			  allSnippets: bool): list<dict<any>>
   if prefix->empty()
-    return true
+    return items
   endif
 
-  var filterText: string = item->get('filterText', word)
-  if matcher == opt.COMPLETIONMATCHER_ICASE
-    return filterText->tolower()->stridx(prefix) == 0
-  elseif matcher == opt.COMPLETIONMATCHER_FUZZY
-    return !matchfuzzy([filterText], prefix)->empty()
-  endif
+  var matched: list<dict<any>> = []
+  for item in items
+    var isSnippet = item->has_key('insertTextFormat')
+      && item.insertTextFormat == protocol.InsertTextFormatSnippet
+    if isSnippet && allSnippets
+      matched->add(item)
+      continue
+    endif
 
-  return filterText->stridx(prefix) == 0
+    # Vim narrows the menu by the inserted text.  Don't offer an item that only
+    # matches with its label: Vim leaves it out, and when the menu is then opened
+    # again <Enter> doesn't start a new line.
+    var text: string
+    if item->has_key('filterText') && item.filterText->type() == v:t_string
+      text = item.filterText
+    elseif isSnippet
+      # What it inserts doesn't have to look like what is typed for it
+      text = item->get('label', '')
+    elseif item->has_key('textEdit') && matcher != opt.COMPLETIONMATCHER_FUZZY
+      text = GetCompletionWord(item, prefix, starttext, start_idx,
+			       chcol, charIdxs)
+    else
+      text = GetCompletionText(item)
+    endif
+
+    if matcher == opt.COMPLETIONMATCHER_CASE
+	? text->stridx(prefix) == 0
+	: matcher == opt.COMPLETIONMATCHER_ICASE
+	? text->tolower()->stridx(prefix) == 0
+	: !matchfuzzy([text], prefix)->empty()
+      matched->add(item)
+    endif
+  endfor
+
+  return matched
 enddef
 
-# Build one completion menu item. Returns {} when the item should be skipped.
-def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
-                           lspOpts: dict<any>, matcher: number,
-                           shouldFilterByPrefix: bool, prefix: string,
+# Build one completion menu item.
+def BuildCompletionMenuItem(item: dict<any>, lazyDoc: bool,
+                           condensed: bool, matcher: number,
+                           prefix: string,
                            starttext: string, start_idx: number,
-                           chcol: number, curLine: number): dict<any>
+                           chcol: number, charIdxs: dict<number>,
+                           curLine: number): dict<any>
   var d: dict<any> = {}
 
-  var [word, insertReplaceTailDeleteChars] =
-    GetCompletionWordAndTailDelete(item, matcher, prefix, starttext,
-                                   start_idx, chcol, curLine)
-  d.word = word
+  var insertReplaceTailDeleteChars = 0
+  if item->has_key('textEdit') && matcher != opt.COMPLETIONMATCHER_FUZZY
+    d.word = GetCompletionWord(item, prefix, starttext, start_idx,
+			       chcol, charIdxs)
+    # For InsertReplaceEdit, remove the replace-only tail after accepting the
+    # completion item.
+    insertReplaceTailDeleteChars =
+      GetInsertReplaceTailDeleteChars(bufnr(), item, curLine, charIdxs)
+  else
+    d.word = GetCompletionText(item)
+  endif
 
   var insertTextFormat = item->get('insertTextFormat', protocol.InsertTextFormatPlainText)
   var insertTextMode = item->get('insertTextMode', protocol.InsertTextModeAsIs)
@@ -470,11 +522,6 @@ def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
   if insertTextFormat == protocol.InsertTextFormatSnippet
     # snippet completion. Needs a snippet plugin to expand the snippet.
     d.word = MakeValidWord(d.word)
-  elseif shouldFilterByPrefix
-    # Filter only for complete lists or when buffer completion is enabled.
-    if !CompletionItemPrefixMatched(item, d.word, prefix, matcher)
-      return {}
-    endif
   endif
 
   d.abbr = item.label
@@ -490,10 +537,11 @@ def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
     d.kind = LspCompleteItemKindChar(item.kind)
   endif
 
-  if lspserver.completionLazyDoc
+  if lazyDoc
     d.info = 'Resolving completion...'
   else
-    if item->has_key('detail') && !item.detail->empty()
+    if item->has_key('detail') && item.detail->type() == v:t_string
+	&& !item.detail->empty()
       # Solve a issue where if a server send a detail field with a "\n", on
       # the menu will be everything joined with a "^@" separating it.
       d.menu = item.detail->split("\n")[0]
@@ -509,10 +557,12 @@ def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
     endif
   endif
 
-  ApplyCompletionItemLabelDetails(item, d)
+  if item->has_key('labelDetails')
+    ApplyCompletionItemLabelDetails(item, d)
+  endif
 
   # Score is used for sorting.
-  d.score = item->get('sortText')
+  d.score = item->get('sortText', '')
   if d.score->empty()
     d.score = item->get('label', '')
   endif
@@ -525,7 +575,7 @@ def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
   # Condense completion menu items to single words (plus kind)
   # Move all additional details to the info popup
   # Caveat: LazyDoc will override moved details!
-  if lspOpts.condensedCompletionMenu
+  if condensed
     const SEP = (s) => empty(s) ? "" : "\n- - -\n"
     var infoText = ''
     if d->has_key('abbr') && len(d.abbr) > len(d.word)
@@ -536,7 +586,7 @@ def BuildCompletionMenuItem(item: dict<any>, lspserver: dict<any>,
       infoText ..= SEP(infoText) .. '    ' .. d.menu
       d.menu = ''
     endif
-    if !lspserver.completionLazyDoc && !empty(infoText)
+    if !lazyDoc && !empty(infoText)
       d.info = infoText .. (d->has_key('info') ? SEP(infoText) .. d.info : '')
     endif
   endif
@@ -561,7 +611,9 @@ def GetCompletionSourceItems(lspserver: dict<any>, cItems: any): list<dict<any>>
     return []
   endif
 
-  var items = ApplyCompletionListItemDefaults(cItems, cItems.items)
+  # Vim checks the type of all the items only once with this variable
+  var items: list<dict<any>> = cItems.items
+  items = ApplyCompletionListItemDefaults(cItems, items)
   if opt.lspOptions.ignoreCompleteItemsIsIncomplete->index(lspserver.name) >= 0
     lspserver.completeItemsIsIncomplete = false
   else
@@ -571,22 +623,71 @@ def GetCompletionSourceItems(lspserver: dict<any>, cItems: any): list<dict<any>>
   return items
 enddef
 
-# Sort and apply server preselect hint.
-def FinalizeCompletionItems(completeItems: list<dict<any>>, matcher: number)
-  if matcher != opt.COMPLETIONMATCHER_FUZZY
-    # Lexographical sort (case-insensitive).
-    completeItems->sort((a, b) =>
-      a.score == b.score ? 0 : a.score >? b.score ? 1 : -1)
+# Return the order in which to display "items", with the item preselected by the
+# server first.  The last eight characters of each string in the list are the
+# index of an item.
+# Sorting strings is much faster than using a function to compare items.
+def SortCompletionItems(items: list<dict<any>>, matcher: number): list<string>
+  var keys: list<string> = []
+  var preselKey = ''
+  var idx = 100000000
+  for item in items
+    var key = ''
+    if matcher != opt.COMPLETIONMATCHER_FUZZY
+      # Lexographical sort (case-insensitive).  Items with an equal score stay
+      # in the same order.
+      var sortText = item->get('sortText', '')
+      if sortText->empty()
+	sortText = item->get('label', '')
+      endif
+      key = sortText->tolower() .. "\x01"
+    endif
+    key ..= idx
+    keys->add(key)
+    if item->has_key('preselect') && !item.preselect->empty()
+	&& (preselKey->empty() || key < preselKey)
+      preselKey = key
+    endif
+    idx += 1
+  endfor
+
+  keys->sort()
+  if !preselKey->empty()
+    keys->insert(keys->remove(keys->index(preselKey)), 0)
   endif
 
-  PromotePreselectedCompletionItem(completeItems)
+  return keys
+enddef
+
+# Open the completion menu again with more items, after typing on.  <Enter> must
+# work as if Vim had narrowed the menu by itself:
+# - After complete() with "noinsert" in 'completeopt' Vim doesn't insert a line
+#   break for <Enter>, until something is typed.  With "noselect" that is the
+#   only effect of "noinsert" here, leave it out.
+# - When an item was selected, and it doesn't match anymore, Vim selects the next
+#   one.  Leave out "noselect" for that.
+def CompleteRefill(completeItems: list<dict<any>>, start_col: number,
+		   selectFirst: bool)
+  var exclude = selectFirst ? 'noselect' : 'noinsert'
+  # This is empty when the buffer uses the global value
+  var save_completeopt = &l:completeopt
+  try
+    if &completeopt =~ '\<noinsert\>' && &completeopt =~ '\<noselect\>'
+      &l:completeopt = &completeopt->split(',')
+	->filter((_, val) => val != exclude)->join(',')
+    endif
+    completeItems->complete(start_col)
+  finally
+    &l:completeopt = save_completeopt
+  endtry
 enddef
 
 # Send completion items either directly to popup (autoComplete) or to omnifunc
 # state cache.
 def DispatchCompletionItems(lspserver: dict<any>,
                             completeItems: list<dict<any>>,
-                            start_col: number, autoComplete: bool)
+                            start_col: number, autoComplete: bool,
+                            refill: dict<bool>)
   if autoComplete && !lspserver.omniCompletePending
     if completeItems->empty()
       # no matches
@@ -605,7 +706,11 @@ def DispatchCompletionItems(lspserver: dict<any>,
       return
     endif
 
-    completeItems->complete(start_col)
+    if refill->empty()
+      completeItems->complete(start_col)
+    else
+      CompleteRefill(completeItems, start_col, refill.selectFirst)
+    endif
     return
   endif
 
@@ -613,66 +718,162 @@ def DispatchCompletionItems(lspserver: dict<any>,
   lspserver.omniCompletePending = false
 enddef
 
-# process the 'textDocument/completion' reply from the LSP server
-# Result: CompletionItem[] | CompletionList | null
-export def CompletionReply(lspserver: dict<any>, cItems: any,
-                           completionError: dict<any> = {})
-  # Handle completion error
-  if !completionError->empty()
-    util.ErrMsg($'Completion failed: {completionError.message}')
-    if lspserver.omniCompletePending
-      lspserver.completeItems = []
-      lspserver.omniCompletePending = false
-    endif
-    return
+# Return the word before the cursor, and what is around it
+def GetCompletionContext(): dict<any>
+  var line = getline('.')
+  var starttext = line->strpart(0, col('.') - 1)
+  var prefix = starttext->matchstr('\k*$')
+  return {
+    bnr: bufnr(),
+    lnum: line('.'),
+    lineCount: line('$'),
+    before: starttext->strpart(0, starttext->len() - prefix->len()),
+    prefix: prefix,
+    after: line->strpart(col('.') - 1)
+  }
+enddef
+
+# Returns true if the items for the request "req" can be used for the word before
+# the cursor now ("context").  It is either the same word, or more of it has been
+# typed.  In that case there must have been something to complete: after only a
+# trigger character a server can leave out items, such as the ones that need an
+# import.
+def IsSameWord(req: dict<any>, context: dict<any>): bool
+  var prefix = req.context.prefix
+  return context.prefix->stridx(prefix) == 0
+      && (!prefix->empty() || context.prefix->empty())
+      && context->copy()->extend({prefix: prefix}) == req.context
+enddef
+
+# Cancel the last completion request if there is no reply yet, and forget about
+# its items.
+def CancelCompletion()
+  var req = lastRequest
+  lastRequest = {}
+  if !req->empty() && !req.answered && req.id != -1
+      && req.job == req.lspserver.job && req.job->job_status() == 'run'
+    # After a restart of the server the ID means something else
+    req.lspserver.sendNotification('$/cancelRequest', {id: req.id})
+  endif
+enddef
+
+# Returns true if the server has not replied to "req" in a reasonable time
+def IsRequestTimedOut(req: dict<any>): bool
+  return !req.answered
+      && req.start->reltime()->reltimefloat() * 1000 > REPLY_TIMEOUT
+enddef
+
+# Prepare for sending a completion request to "lspserver".  This replaces the
+# last request.  The caller sets "id" and passes the result to
+# CompletionReply().
+export def NewCompletionRequest(lspserver: dict<any>): dict<any>
+  var context = GetCompletionContext()
+  # How long the user has been waiting for the items for this word
+  var start = !lastRequest->empty() && !lastRequest.answered
+      && IsSameWord(lastRequest, context)
+      && !IsRequestTimedOut(lastRequest) ? lastRequest.start : reltime()
+  CancelCompletion()
+  lastRequest = {
+    lspserver: lspserver,
+    job: lspserver.job,
+    id: -1,
+    context: context,
+    start: start,
+    # Whether the reply has come, and whether it has been used
+    answered: false,
+    processed: false,
+    # The items in the reply, if these are all the items for the word
+    items: []
+  }
+  return lastRequest
+enddef
+
+# Try to do without a new completion request, when the user has typed more of a
+# word.  Returns true if there are items for it already, or will be when the
+# reply for the last request comes.
+def ReuseCompletion(lspserver: dict<any>): bool
+  var req = lastRequest
+  if req->empty() || req.lspserver isnot lspserver || req.job != lspserver.job
+      || (!req.processed && req.id == -1) || lspserver.omniCompletePending
+      || IsRequestTimedOut(req) || !IsSameWord(req, GetCompletionContext())
+    return false
   endif
 
-  if cItems->empty()
-    if lspserver.omniCompletePending
-      lspserver.completeItems = []
-      lspserver.omniCompletePending = false
-    endif
-    return
+  if !req.processed
+    return req.answered || req.start->reltime()->reltimefloat() * 1000
+      > (lspserver->get('hasLargeCompletions', false)
+	 ? REPLACE_LARGE_REQUEST_TIME : REPLACE_REQUEST_TIME)
   endif
 
-  var items = GetCompletionSourceItems(lspserver, cItems)
+  return !req.items->empty() && ShowCompletionItems(lspserver, req.items, req)
+enddef
 
+# Display the completion menu with the "items" that match the word before the
+# cursor.  "req" is the request for these items.  "refill" is set when called by
+# RefillCompletionMenu().
+# Returns false if there are none.
+def ShowCompletionItems(lspserver: dict<any>, items: list<dict<any>>,
+			req: dict<any>, refill: dict<bool> = {}): bool
   var lspOpts = opt.lspOptions
+  var matcher = lspOpts.completionMatcherValue
 
   # Get the keyword prefix before the current cursor column.
   var chcol = charcol('.')
   var starttext = chcol == 1 ? '' : getline('.')[ : chcol - 2]
   var [prefix, start_idx, end_idx] = starttext->matchstrpos('\k*$')
-  if lspOpts.completionMatcherValue == opt.COMPLETIONMATCHER_ICASE
+  # The server has replied for less than there is now
+  var typedMore = !req->empty() && req.context.prefix !=# prefix
+  if matcher == opt.COMPLETIONMATCHER_ICASE
     prefix = prefix->tolower()
   endif
 
-  var start_col = start_idx + 1
+  # Filter only for complete lists or when buffer completion is enabled.
+  var filterPrefix = !lspserver.completeItemsIsIncomplete
+    || lspOpts.useBufferCompletion ? prefix : ''
+  var charIdxs: dict<number> = {}
+  var matched = FilterCompletionItems(items, matcher,
+				      typedMore ? prefix : filterPrefix,
+				      starttext, start_idx, chcol, charIdxs,
+				      !typedMore)
 
+  # Add what doesn't come from the server
+  var extraItems: list<dict<any>> = []
   if lspOpts.ultisnipsSupport
-    snippet.CompletionUltiSnips(prefix, items)
+    snippet.CompletionUltiSnips(prefix, extraItems)
   elseif lspOpts.vsnipSupport
-    snippet.CompletionVsnip(items)
+    snippet.CompletionVsnip(extraItems)
   endif
-
   if lspOpts.useBufferCompletion
-    CompletionFromBuffer(items)
+    CompletionFromBuffer(extraItems)
+  endif
+  if !extraItems->empty()
+    matched = matched + FilterCompletionItems(extraItems, matcher,
+					      filterPrefix, starttext,
+					      start_idx, chcol, charIdxs, true)
   endif
 
-  var matcher = lspOpts.completionMatcherValue
-  var shouldFilterByPrefix =
-    !lspserver.completeItemsIsIncomplete || lspOpts.useBufferCompletion
+  # An omni-completion function has to return all the items
+  var autoComplete = lspOpts.autoComplete && !lspserver.omniCompletePending
+  var maxItems = autoComplete ? lspOpts.maxCompletionItems : 0
 
   var completeItems: list<dict<any>> = []
   var seenItemKeys: dict<bool> = {}
   var curLine = line('.') - 1
-  for item in items
-    var d = BuildCompletionMenuItem(item, lspserver, lspOpts, matcher,
-                                    shouldFilterByPrefix, prefix,
-                                    starttext, start_idx, chcol, curLine)
-    if d->empty()
-      continue
+  var isCut = false
+  # Vim checks the type of everything in a Dict argument.  Don't use a big one,
+  # such as "lspserver", for each item.
+  var lazyDoc: bool = lspserver.completionLazyDoc
+  var condensed: bool = lspOpts.condensedCompletionMenu
+  for sortKey in SortCompletionItems(matched, matcher)
+    if maxItems > 0 && completeItems->len() >= maxItems
+      isCut = true
+      break
     endif
+
+    var d = BuildCompletionMenuItem(matched[sortKey[-8 : ]->str2nr()],
+				    lazyDoc, condensed, matcher, prefix,
+				    starttext, start_idx, chcol, charIdxs,
+				    curLine)
 
     # Dont include duplicate items
     if lspOpts.filterCompletionDuplicates
@@ -691,9 +892,140 @@ export def CompletionReply(lspserver: dict<any>, cItems: any,
     completeItems->add(d)
   endfor
 
-  FinalizeCompletionItems(completeItems, matcher)
-  DispatchCompletionItems(lspserver, completeItems, start_col,
-                          lspOpts.autoComplete)
+  DispatchCompletionItems(lspserver, completeItems, start_idx + 1,
+                          lspOpts.autoComplete, refill)
+  if autoComplete
+    cutMenu = !isCut || req->empty() ? {} : {
+      lspserver: lspserver,
+      req: req,
+      items: items,
+      firstItem: completeItems[0].user_data,
+      prefix: starttext->strpart(start_idx)
+    }
+  endif
+  return !completeItems->empty()
+enddef
+
+# Returns true if the user has selected an item in the completion menu
+def IsCompletionItemSelected(): bool
+  return pumvisible() && complete_info(['selected']).selected != -1
+enddef
+
+# Vim narrows the menu when typing on, but doesn't know about the items that were
+# left out.  Add them, so that the menu is what it would have been with all the
+# items.
+# Returns true if there are items to show.
+def RefillCompletionMenu(): bool
+  if cutMenu->empty()
+    return false
+  endif
+
+  # The user or a plugin can have opened another menu.  There isn't always a
+  # CompleteDone event then.
+  var info = complete_info(['mode', 'items', 'selected'])
+  if info.mode != 'eval' || info.items->empty()
+      || info.items[0]->get('user_data', '') isnot cutMenu.firstItem
+    cutMenu = {}
+    return false
+  endif
+
+  var isSelected = info.selected != -1
+  if (pumvisible() && isSelected)
+      || cutMenu.prefix ==# GetCompletionContext().prefix
+    return false
+  endif
+
+  return ShowCompletionItems(cutMenu.lspserver, cutMenu.items, cutMenu.req,
+			     {selectFirst: isSelected})
+enddef
+
+# Process the result in a completion reply.  See CompletionReply().
+# Returns true if there are items for the word before the cursor and there can't
+# be more of them.
+def ProcessCompletionItems(lspserver: dict<any>, cItems: any,
+			   completionError: dict<any>, req: dict<any>): bool
+  # Handle completion error
+  if !completionError->empty()
+    if completionError->get('code', 0) != protocol.ErrorCodeRequestCancelled
+      util.ErrMsg($'Completion failed: {completionError.message}')
+    endif
+    if lspserver.omniCompletePending
+      lspserver.completeItems = []
+      lspserver.omniCompletePending = false
+    endif
+    return false
+  endif
+
+  if cItems->empty()
+    if lspserver.omniCompletePending
+      lspserver.completeItems = []
+      lspserver.omniCompletePending = false
+    endif
+    return false
+  endif
+
+  var items = GetCompletionSourceItems(lspserver, cItems)
+  if !req->empty() && !lspserver.completeItemsIsIncomplete
+    req.items = items
+  endif
+
+  return ShowCompletionItems(lspserver, items, req)
+    && !lspserver.completeItemsIsIncomplete
+enddef
+
+# Use the reply to the last completion request "req", unless the user has gone on
+# to something else.
+def UseCompletionReply(cItems: any, completionError: dict<any>, req: dict<any>)
+  if req isnot lastRequest
+    return
+  endif
+
+  req.processed = true
+  var context = GetCompletionContext()
+  if !IsSameWord(req, context) || IsCompletionItemSelected()
+    return
+  endif
+
+  if !ProcessCompletionItems(req.lspserver, cItems, completionError, req)
+      && context.prefix !=# req.context.prefix && mode() =~ '^[iR]'
+    # No request was sent for what has been typed in the meantime
+    LspComplete()
+  endif
+enddef
+
+# process the 'textDocument/completion' reply from the LSP server
+# Result: CompletionItem[] | CompletionList | null
+# "req" is the result of NewCompletionRequest().  The reply is dropped if there
+# is a newer request, or if the user has gone on to something else.
+export def CompletionReply(lspserver: dict<any>, cItems: any,
+                           completionError: dict<any> = {},
+                           req: dict<any> = {})
+  if req->empty()
+    ProcessCompletionItems(lspserver, cItems, completionError, req)
+    return
+  endif
+
+  req.answered = true
+
+  # Also look at the size of a reply that isn't used, it took time to decode
+  var items = cItems->type() == v:t_dict ? cItems->get('items', []) : cItems
+  var itemCount = items->type() == v:t_list ? items->len() : 0
+  if itemCount > LARGE_REPLY_ITEMS
+    lspserver.hasLargeCompletions = true
+  endif
+
+  if req isnot lastRequest
+    return
+  endif
+
+  if !opt.lspOptions.autoComplete || lspserver.omniCompletePending
+    req.processed = true
+    ProcessCompletionItems(lspserver, cItems, completionError, {})
+  elseif itemCount > DEFER_REPLY_ITEMS
+    timer_start(10, (_) => UseCompletionReply(cItems, completionError, req))
+  else
+    UseCompletionReply(cItems, completionError, req)
+  endif
 enddef
 
 # Check if completion item is selected
@@ -908,6 +1240,8 @@ def g:LspOmniFunc(findstart: number, base: string): any
     var count: number = 0
     while lspserver.omniCompletePending && count < 1000
       if complete_check()
+	# The user has typed something, don't wait for this reply anymore
+	lspserver.omniCompletePending = false
 	return v:none
       endif
       sleep 2m
@@ -958,8 +1292,18 @@ export def LspComplete(force: bool = false)
   endif
 
   var [triggerKind, triggerChar] = GetTriggerAttributes(lspserver)
-  if triggerKind < 0 && !force
-    return
+  if !force
+    if triggerKind < 0
+      # The items for the previous word are not needed anymore
+      if !lspserver.omniCompletePending
+	CancelCompletion()
+      endif
+      return
+    endif
+
+    if RefillCompletionMenu() || ReuseCompletion(lspserver)
+      return
+    endif
   endif
 
   [triggerKind, triggerChar] =
@@ -970,6 +1314,14 @@ export def LspComplete(force: bool = false)
 
   # initiate a request to LSP server to get list of completions
   lspserver.getCompletion(triggerKind, triggerChar)
+enddef
+
+# The reply for the last request is not needed anymore, unless Insert mode is only
+# left for one command with CTRL-O.
+def LspCompleteInsertLeave()
+  if mode(1) !~ '^ni'
+    CancelCompletion()
+  endif
 enddef
 
 # Lazy complete documentation handler
@@ -1060,6 +1412,11 @@ def LspCompleteDone(bnr: number)
     return
   endif
 
+  if !v:completed_item->empty()
+    # The word is complete.  Accepting the item can also change other text.
+    CancelCompletion()
+  endif
+
   var completionData: any = v:completed_item->get('user_data', '')
   if completionData->type() != v:t_dict
       || !opt.lspOptions.completionTextEdit
@@ -1139,6 +1496,19 @@ export def BufferInit(lspserver: dict<any>, bnr: number, ftype: string)
 		event: 'TextChangedI',
 		group: 'LSPBufferAutocmds',
 		cmd: 'LspComplete()'})
+    acmds->add({bufnr: bnr,
+		replace: true,
+		event: 'TextChangedP',
+		group: 'LSPBufferAutocmds',
+		cmd: 'RefillCompletionMenu()'})
+    # Can't use "replace", there are other commands for this event
+    var insertLeave = {bufnr: bnr,
+		       event: 'InsertLeave',
+		       group: 'LSPBufferAutocmds'}
+    if autocmd_get(insertLeave)
+	->indexof((_, acmd) => acmd.cmd == 'LspCompleteInsertLeave()') == -1
+      acmds->add(insertLeave->extend({cmd: 'LspCompleteInsertLeave()'}))
+    endif
   endif
 
   if LspOmniComplEnabled(ftype)

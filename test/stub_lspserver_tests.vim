@@ -2318,7 +2318,7 @@ enddef
 # StubReply() is called.  Edits Xgoto.txt with the cursor on "two" and turns
 # off the "g:LSPTest" shortcut, so that rpc_a() is really asynchronous.
 var stubGotoCount = 0
-def WithHoldingServer(Fn: func(dict<any>))
+def WithHoldingServer(Fn: func(dict<any>), extraArgs: list<string> = [])
   if exepath('python3')->empty()
     return
   endif
@@ -2331,7 +2331,7 @@ def WithHoldingServer(Fn: func(dict<any>))
     name: ftype,
     filetype: ftype,
     path: exepath('python3'),
-    args: ['stub_lspserver.py', logfile, '--hold']
+    args: ['stub_lspserver.py', logfile, '--hold'] + extraArgs
   }])
 
   writefile(['one two three', 'four five six', 'seven eight nine'],
@@ -2837,7 +2837,8 @@ enddef
 # test function: waiting for a key, and errors outside of a :try.
 # "lines" is executed in that Vim.  It can use Reply(), which answers the first
 # request, and Record(), which adds the state to the list from GotoVimState().
-def WithGotoVim(lines: list<string>, Fn: func(number))
+def WithGotoVim(lines: list<string>, Fn: func(number),
+		extraArgs: list<string> = [])
   if exepath('python3')->empty() || !has('terminal')
     return
   endif
@@ -2874,12 +2875,14 @@ def WithGotoVim(lines: list<string>, Fn: func(number))
       endif
     }, {repeat: -1})
   END
+  script->map((_, line) => line->substitute("'--hold'",
+    "'--hold'" .. extraArgs->mapnew((_, arg) => $", '{arg}'")->join(''), ''))
   writefile(script + lines, 'Xgoto_vim.vim')
   writefile(['one two three', 'four five six'], 'Xgoto.txt')
   writefile(['alpha', 'beta gamma'], 'Xgoto_target.txt')
   delete('Xgoto_state')
 
-  var bnr = term_start([v:progpath, '-u', 'NONE', '-i', 'NONE', '-S',
+  var bnr = term_start([v:progpath, '-N', '-u', 'NONE', '-i', 'NONE', '-S',
 			'Xgoto_vim.vim'], {term_rows: 15, term_cols: 70})
   g:WaitForAssert(() => assert_true(filereadable('Xgoto_state')))
   Fn(bnr)
@@ -2950,6 +2953,733 @@ def g:Test_Goto_AutocmdError()
 		 state[5]->substitute("\n", ' ', 'g'))
   })
   delete('Xgoto_autocmds.vim')
+enddef
+
+# Run "Fn" in Insert mode, at the end of the line "text", with a stub language
+# server that holds back its completion replies until StubReply() is called.
+def WithCompletion(text: string, Fn: func(dict<any>), opts: dict<any> = {})
+  var defaults = {completionMatcher: 'case', maxCompletionItems: 1000,
+		  useBufferCompletion: false}
+  WithHoldingServer((lspserver) => {
+    g:LspOptionsSet(defaults->copy()->extend(opts))
+    try
+      setline(1, text)
+      cursor(1, 1)
+      g:StubCompletion = () => {
+	Fn(lspserver)
+      }
+      inoremap <F5> <Cmd>call g:StubCompletion()<CR>
+      feedkeys("A\<F5>\<Esc>", 'xt')
+      assert_notmatch('Warn:\|Error:', execute('messages'))
+    finally
+      iunmap <F5>
+      unlet g:StubCompletion
+      g:LspOptionsSet(defaults)
+    endtry
+  }, ['--completion'])
+enddef
+
+# Set the text of the current line, with the cursor at the end, as if it was
+# typed.  Vim doesn't trigger this event by itself in a test function.
+def Typed(text: string)
+  if pumvisible()
+    # This event is only triggered without a menu
+    []->complete(col('.'))
+  endif
+  setline('.', text)
+  cursor(line('.'), text->len() + 1)
+  doautocmd <nomodeline> TextChangedI
+enddef
+
+# Completion items with "labels"
+def StubItems(labels: list<string>): list<dict<any>>
+  return labels->mapnew((_, label) => ({label: label, kind: 6}))
+enddef
+
+# The words in the completion menu
+def MenuWords(): list<string>
+  return pumvisible()
+    ? complete_info(['items']).items->mapnew((_, item) => item.word)
+    : []
+enddef
+
+# Messages the stub server received, after waiting for it to see them all
+def CompletionLog(): list<dict<any>>
+  lsp.Server().rpc('stub/unknown', {}, {handleError: false})
+  return StubLog()
+enddef
+
+# The completion requests which the stub server received, as the character of
+# the position and the kind of trigger
+def CompletionRequests(): list<list<number>>
+  return CompletionLog()
+    ->filter((_, msg) => msg.method == 'textDocument/completion')
+    ->mapnew((_, msg) => [msg.params.position.character,
+			  msg.params.context.triggerKind])
+enddef
+
+# The indexes of the completion requests which were cancelled
+def CancelledRequests(): list<number>
+  var ids = CompletionLog()
+    ->filter((_, msg) => msg.method == 'textDocument/completion')
+    ->mapnew((_, msg) => msg.id)
+  return CompletionLog()
+    ->filter((_, msg) => msg.method == '$/cancelRequest')
+    ->mapnew((_, msg) => ids->index(msg.params.id))
+enddef
+
+# When a request has been pending for a while, no other is sent for the rest of
+# the word.  The reply is used for what has been typed by then.
+def g:Test_Completion_OneRequestPerWord()
+  WithCompletion('', (lspserver) => {
+    Typed('x f')
+    sleep 120m
+    Typed('x fo')
+    Typed('x foo')
+    assert_equal([], MenuWords())
+    StubReply(lspserver, 0, {result: StubItems(['foob', 'fob', 'fooa', 'g'])})
+    assert_equal(['fooa', 'foob'], MenuWords())
+    assert_equal([[3, 1]], CompletionRequests())
+    assert_equal([], CancelledRequests())
+  })
+enddef
+
+# A request for less of the word is replaced when typing fast, as the reply can be
+# much larger.  But a menu must appear in the end, also when typing on and on.
+def g:Test_Completion_TypingFast()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    Typed('fo')
+    assert_equal([0], CancelledRequests())
+    sleep 120m
+    Typed('foo')
+    assert_equal([[1, 1], [2, 1]], CompletionRequests())
+    StubReply(lspserver, 0, {result: StubItems(['fooa', 'fab'])})
+    assert_equal([], MenuWords())
+    StubReply(lspserver, 1, {result: StubItems(['fooa', 'foob', 'fob'])})
+    assert_equal(['fooa', 'foob'], MenuWords())
+  })
+enddef
+
+# When the user has gone on to another word, the request is cancelled and its
+# reply is dropped.
+def g:Test_Completion_StaleReply()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    Typed('f ')
+    assert_equal([0], CancelledRequests())
+    StubReply(lspserver, 0, {result: StubItems(['foo', 'fob'])})
+    assert_equal([], MenuWords())
+
+    # Also when there is a newer request.  An error isn't displayed.
+    Typed('f b')
+    Typed('f b.')
+    Typed('f b.c')
+    assert_equal([0, 1, 2], CancelledRequests())
+    assert_equal([[1, 1], [3, 1], [4, 2], [5, 1]], CompletionRequests())
+    StubReply(lspserver, 1, {result: StubItems(['bar', 'baz', 'cat'])})
+    StubReply(lspserver, 2, {error: {code: -32603, message: 'gone'}})
+    assert_equal([], MenuWords())
+    StubReply(lspserver, 3, {result: StubItems(['cab', 'cat', 'dog'])})
+    assert_equal(['cab', 'cat'], MenuWords())
+  })
+enddef
+
+# A reply is dropped when something else has changed since the request
+def g:Test_Completion_StaleReply_Moved()
+  WithCompletion('', (lspserver) => {
+    var request = 0
+    var Check = (what: string, ChangeState: func()) => {
+      Typed('f')
+      ChangeState()
+      StubReply(lspserver, request, {result: StubItems(['foo', 'fob'])})
+      assert_equal([], MenuWords(), what)
+      request += 1
+      Typed('')
+    }
+
+    Check('cursor moved in the line', () => {
+      setline(1, 'x f')
+      cursor(1, 2)
+    })
+    Check('text before the word', () => {
+      setline(1, 'x.f')
+      cursor(1, 4)
+    })
+    Check('text after the word', () => {
+      setline(1, 'fx')
+      cursor(1, 2)
+    })
+    Check('shorter word', () => {
+      setline(1, '')
+    })
+    Check('other line', () => {
+      setline(2, 'f')
+      cursor(2, 2)
+    })
+    cursor(1, 1)
+    Check('other buffer', () => {
+      :new
+      setline(1, 'f')
+      cursor(1, 2)
+    })
+    :bwipe!
+  })
+enddef
+
+# Leaving Insert mode cancels the request
+def g:Test_Completion_StaleReply_InsertLeave()
+  WithHoldingServer((lspserver) => {
+    setline(1, '')
+    cursor(1, 1)
+    g:StubCompletion = () => Typed('f')
+    inoremap <F5> <Cmd>call g:StubCompletion()<CR>
+    feedkeys("i\<F5>\<Esc>", 'xt')
+    iunmap <F5>
+    unlet g:StubCompletion
+    StubReply(lspserver, 0, {result: StubItems(['foo', 'fob'])})
+    assert_equal([0], CancelledRequests())
+    assert_equal(['f'], getline(1, 1))
+    assert_notmatch('Warn:\|Error:', execute('messages'))
+  }, ['--completion'])
+enddef
+
+# An error for the pending request is displayed
+def g:Test_Completion_Error()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    StubReply(lspserver, 0, {error: {code: -32603, message: 'broken'}})
+    assert_match('Error: Completion failed: broken', execute('messages'))
+    :messages clear
+
+    # The server can cancel a request by itself
+    Typed('fo')
+    StubReply(lspserver, 1, {error: {code: -32800, message: ''}})
+    assert_equal('', execute('messages')->trim())
+  })
+enddef
+
+# When a server sends very large replies, don't wait for the one for the first
+# letter of a word when there is more to go on.
+def g:Test_Completion_LargeReply()
+  WithCompletion('', (lspserver) => {
+    var items = StubItems(range(6000)->mapnew((_, i) => $'foo{i}'))
+    # Also when the large reply is not used
+    Typed('f')
+    Typed('f ')
+    StubReply(lspserver, 0, {result: items})
+    assert_equal([], MenuWords())
+
+    Typed('f b')
+    sleep 120m
+    Typed('f ba')
+    assert_equal([0, 1], CancelledRequests())
+    StubReply(lspserver, 1, {result: items})
+    assert_equal([], MenuWords())
+    StubReply(lspserver, 2, {result: StubItems(['bat', 'bar'])})
+    assert_equal(['bar', 'bat'], MenuWords())
+
+    # But a menu must appear in the end, also when typing on and on
+    Typed('f c')
+    Typed('f ca')
+    sleep 350m
+    Typed('f cat')
+    Typed('f catc')
+    assert_equal([0, 1, 3], CancelledRequests())
+    StubReply(lspserver, 4, {result: StubItems(['catch', 'cat', 'car'])})
+    assert_equal(['catch'], MenuWords())
+
+    Typed('f f')
+    StubReply(lspserver, 5, {result: items})
+    assert_equal(1000, MenuWords()->len())
+    assert_equal(['foo0', 'foo1', 'foo10'], MenuWords()[ : 2])
+  })
+enddef
+
+# Only the best items are in the menu when there are too many
+def g:Test_Completion_MaxItems()
+  for matcher in ['case', 'icase', 'fuzzy']
+    WithCompletion('', (lspserver) => {
+      var items: list<dict<any>> = []
+      for i in range(20)
+	items->add({label: $'fa{i}', sortText: printf('%02d', 40 - i)})
+      endfor
+      items->add({label: 'x', sortText: '00'})
+      items->add({label: 'fz', sortText: '99', preselect: true})
+      Typed('f')
+      StubReply(lspserver, 0, {result: items->deepcopy()})
+      # With fuzzy matching the items are in the order of the server
+      assert_equal(matcher == 'fuzzy' ? ['fz', 'fa0', 'fa1', 'fa2', 'fa3']
+		   : ['fz', 'fa19', 'fa18', 'fa17', 'fa16'],
+		   MenuWords(), matcher)
+
+      # No limit
+      g:LspOptionsSet({maxCompletionItems: 0})
+      Typed('')
+      Typed('f')
+      StubReply(lspserver, 1, {result: items->deepcopy()})
+      assert_equal(21, MenuWords()->len())
+    }, {maxCompletionItems: 5, completionMatcher: matcher})
+  endfor
+enddef
+
+# When typing on with a menu that is not complete, the items which were left out
+# are added, without another request.
+def g:Test_Completion_MaxItems_Narrow()
+  WithCompletion('', (lspserver) => {
+    var labels = ['faa', 'fab', 'fac', 'fba', 'fbb', 'fbc', 'fbdx', 'fcc']
+    Typed('f')
+    StubReply(lspserver, 0, {result: StubItems(labels)})
+    assert_equal(['faa', 'fab', 'fac'], MenuWords())
+
+    # Vim itself has these keep the menu open and triggers TextChangedP
+    setline(1, 'fb')
+    cursor(1, 3)
+    doautocmd <nomodeline> TextChangedP
+    assert_equal(['fba', 'fbb', 'fbc'], MenuWords())
+
+    setline(1, 'fbd')
+    cursor(1, 4)
+    doautocmd <nomodeline> TextChangedP
+    assert_equal(['fbdx'], MenuWords())
+    assert_equal([[1, 1]], CompletionRequests())
+  }, {maxCompletionItems: 3})
+enddef
+
+# The items for a word are used again, until something else changes
+def g:Test_Completion_Reuse()
+  WithCompletion('', (lspserver) => {
+    Typed('x f')
+    StubReply(lspserver, 0, {result: StubItems(['foo', 'fob', 'fab'])})
+    assert_equal(['fab', 'fob', 'foo'], MenuWords())
+    Typed('x fo')
+    assert_equal(['fob', 'foo'], MenuWords())
+    Typed('x f')
+    assert_equal(['fab', 'fob', 'foo'], MenuWords())
+    assert_equal(1, CompletionRequests()->len())
+
+    # When nothing matches, ask the server
+    Typed('x fx')
+    assert_equal([[3, 1], [4, 1]], CompletionRequests())
+    StubReply(lspserver, 1, {result: StubItems(['fx1', 'fx2'])})
+    assert_equal(['fx1', 'fx2'], MenuWords())
+
+    # Not for a shorter word than the one in the request
+    Typed('x f')
+    assert_equal(3, CompletionRequests()->len())
+    StubReply(lspserver, 2, {result: StubItems(['foo', 'fob'])})
+
+    # Nor with different text around it, or lines added or removed
+    Typed('y f')
+    assert_equal(4, CompletionRequests()->len())
+    StubReply(lspserver, 3, {result: StubItems(['foo', 'fob'])})
+    append(1, 'f')
+    Typed('y fo')
+    assert_equal(5, CompletionRequests()->len())
+    StubReply(lspserver, 4, {result: StubItems(['foo', 'fob'])})
+    cursor(2, 1)
+    Typed('fo')
+    assert_equal(6, CompletionRequests()->len())
+    StubReply(lspserver, 5, {result: StubItems(['foo', 'fob'])})
+
+    # Nor when the user asks for completion
+    completion.LspComplete(true)
+    assert_equal(7, CompletionRequests()->len())
+  })
+enddef
+
+# After a trigger character the server can leave out what there is only for a
+# letter, as typescript-language-server does for the imports after "<"
+def g:Test_Completion_Reuse_NotAfterTriggerChar()
+  WithCompletion('', (lspserver) => {
+    Typed('x.')
+    Typed('x.f')
+    assert_equal([[2, 2], [3, 1]], CompletionRequests())
+    assert_equal([0], CancelledRequests())
+    StubReply(lspserver, 0, {result: StubItems(['foo', 'bar'])})
+    assert_equal([], MenuWords())
+    StubReply(lspserver, 1, {result: StubItems(['foo', 'fob', 'fab'])})
+    assert_equal(['fab', 'fob', 'foo'], MenuWords())
+  })
+enddef
+
+# An incomplete reply is displayed, but the server is asked for more
+def g:Test_Completion_Reuse_NotIncomplete()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    sleep 120m
+    Typed('fo')
+    StubReply(lspserver, 0, {result: {
+      isIncomplete: true, items: StubItems(['foo', 'fob', 'fab'])}})
+    assert_equal(['fob', 'foo'], MenuWords())
+    assert_equal([[1, 1], [2, 3]], CompletionRequests())
+    StubReply(lspserver, 1, {result: {
+      isIncomplete: true, items: StubItems(['foo', 'fob', 'fof'])}})
+    assert_equal(['fob', 'fof', 'foo'], MenuWords())
+    assert_equal(2, CompletionRequests()->len())
+    Typed('foo')
+    assert_equal([3, 3], CompletionRequests()[-1])
+  })
+enddef
+
+# A reply doesn't take away the item that the user has selected in the menu
+def g:Test_Completion_ReplyWithSelectedItem()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    sleep 120m
+    Typed('fo')
+    StubReply(lspserver, 0, {result: {
+      isIncomplete: true, items: StubItems(['fob', 'fobs'])}})
+    g:StubReplyNow = () => {
+      StubReply(lspserver, 1, {result: StubItems(['fob', 'fobs', 'fobx'])})
+      g:selected = [complete_info(['selected']).selected, getline('.')]
+    }
+    inoremap <F6> <Cmd>call g:StubReplyNow()<CR>
+    # Runs after this, still in Insert mode
+    feedkeys("\<C-N>\<F6>", 'i')
+  })
+  iunmap <F6>
+  assert_equal([0, 'fob'], g:selected)
+  unlet g:StubReplyNow g:selected
+enddef
+
+# Omni-completion waits for its own reply, and has all the items
+def g:Test_Completion_Omni()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    assert_equal(0, g:LspOmniFunc(1, ''))
+    assert_true(g:LspOmniCompletePending())
+    assert_equal([0], CancelledRequests())
+    StubReply(lspserver, 0, {result: StubItems(['old'])})
+    assert_true(g:LspOmniCompletePending())
+    StubReply(lspserver, 1, {result: StubItems(['fb', 'fc', 'fa', 'g'])})
+    assert_false(g:LspOmniCompletePending())
+    assert_equal(['fa', 'fb', 'fc'],
+		 g:LspOmniFunc(0, 'f')->mapnew((_, item) => item.word))
+  }, {maxCompletionItems: 2})
+enddef
+
+# In a Vim in a terminal, where the keys and the events are real: Vim narrows
+# the menu, and what was left out is added.
+def g:Test_Completion_RealKeys()
+  var lines =<< trim END
+    g:LspOptionsSet({maxCompletionItems: 3})
+    def g:Menu(): list<string>
+      return pumvisible() ? complete_info(['items', 'selected']).items
+	->mapnew((_, item) => item.word) : []
+    enddef
+    def Answer()
+      lsp#lsp#Server().sendNotification('stub/reply', {request: 0,
+	reply: {result: ['faa', 'fab', 'fac', 'fba', 'fbb', 'fbc', 'fbcd']
+	  ->mapnew((_, label) => ({label: label}))}})
+    enddef
+    def State()
+      g:events = [g:Menu(), getline('.')]
+      Record()
+    enddef
+    inoremap <F2> <Cmd>call <SID>Answer()<CR>
+    inoremap <F3> <Cmd>call <SID>State()<CR>
+  END
+  WithGotoVim(lines, (bnr) => {
+    var count = 0
+    # Send keys, and then look at the menu
+    var Check = (keys: string, expected: list<any>) => {
+      for key in keys->split('\zs')
+	term_sendkeys(bnr, key)
+	sleep 50m
+      endfor
+      count += 1
+      term_sendkeys(bnr, "\<F3>")
+      g:WaitForAssert(() => assert_equal(count, GotoVimState()->len()))
+      assert_equal(expected, GotoVimState()[-1][4])
+    }
+    term_sendkeys(bnr, "of")
+    sleep 200m
+    term_sendkeys(bnr, "\<F2>")
+    sleep 200m
+    Check('', [['faa', 'fab', 'fac'], 'f'])
+    Check('b', [['fba', 'fbb', 'fbc'], 'fb'])
+    # Selecting an item changes the text, but not the menu
+    Check("\<C-N>\<C-N>", [['fba', 'fbb', 'fbc'], 'fbb'])
+    Check("\<C-P>\<C-P>", [['fba', 'fbb', 'fbc'], 'fb'])
+    Check('c', [['fbc', 'fbcd'], 'fbc'])
+    assert_equal(1, StubLog()
+      ->filter((_, msg) => msg.method == 'textDocument/completion')->len())
+    term_sendkeys(bnr, "\<Esc>")
+  }, ['--completion'])
+enddef
+
+# Vim script for WithGotoVim(), to answer completion requests and to look at the
+# menu.  "setup" is done before the server is ready.
+def CompletionVimLines(labels: list<string>, setup: list<string>): list<string>
+  var lines =<< trim END
+    # For the last request
+    def Answer()
+      lsp#lsp#Server().sendNotification('stub/reply', {request: -1,
+	reply: {result: labels->mapnew((_, label) => ({label: label}))}})
+    enddef
+    def State()
+      g:events = [pumvisible() ? complete_info(['matches']).matches
+	->mapnew((_, item) => item.word) : [], getline(1, '$'), &completeopt]
+      Record()
+    enddef
+    :%delete _
+    inoremap <F2> <Cmd>call <SID>Answer()<CR>
+    inoremap <F3> <Cmd>call <SID>State()<CR>
+  END
+  return setup + [$'const labels = {labels->string()}'] + lines
+enddef
+
+# Type "keys" in the Vim of terminal buffer "bnr", "delay" milliseconds apart.
+# Each item in "keys" is one key, or more that are typed at once.
+def TypeKeys(bnr: number, keys: list<string>, delay: number = 60)
+  for key in keys
+    term_sendkeys(bnr, key)
+    exe $'sleep {delay}m'
+  endfor
+enddef
+
+# The completion menu, the lines and 'completeopt' in the other Vim
+def MenuAndLines(bnr: number): list<any>
+  var count = GotoVimState()->len()
+  term_sendkeys(bnr, "\<F3>")
+  g:WaitForAssert(() => assert_equal(count + 1, GotoVimState()->len()))
+  return GotoVimState()[-1][4]
+enddef
+
+# <Enter> does the same after typing on in a menu that is not complete as in one
+# that is: start a new line when no item is selected.
+def g:Test_Completion_MaxItems_Enter()
+  var labels = ['faa', 'fab', 'fac', 'fba', 'fbb', 'fbc', 'fbcd', 'fca']
+  for noNewline in [true, false]
+    var results: list<list<any>> = []
+    for maxItems in [0, 3]
+      var setup = [$'g:LspOptionsSet({{maxCompletionItems: {maxItems}, noNewlineInCompletion: {noNewline}}})']
+      WithGotoVim(CompletionVimLines(labels, setup), (bnr) => {
+	var result: list<any> = []
+	# Type "keys" after opening the menu for "f", return the lines
+	var Check = (keys: list<string>, delay: number) => {
+	  TypeKeys(bnr, ["\<Esc>:%delete _\<CR>", 'i', 'f'])
+	  sleep 60m
+	  TypeKeys(bnr, ["\<F2>"])
+	  sleep 100m
+	  assert_equal(maxItems == 0 ? 8 : 3, MenuAndLines(bnr)[0]->len())
+	  TypeKeys(bnr, keys, delay)
+	  sleep 100m
+	  result->add(MenuAndLines(bnr))
+	}
+	Check(['b', "\<CR>"], 60)
+	Check(['b', "\<CR>", "\<CR>"], 60)
+	Check(['b', 'c', "\<CR>"], 60)
+	Check(['c', "\<CR>"], 60)
+	Check(["b\<CR>"], 60)
+	Check(["b\<CR>new"], 60)
+	Check(['b', "\<CR>", 'n', 'e', 'w'], 5)
+	Check(['b', "\<CR>", 'n', 'e', 'w'], 30)
+	Check(['b', "\<Down>", "\<CR>"], 60)
+	Check(['b', "\<Down>", "\<CR>", "\<CR>"], 60)
+	Check(['b', "\<C-N>", "\<CR>"], 60)
+	Check(['b', "\<Down>", "\<Up>", "\<CR>"], 60)
+	Check(['b', "\<C-Y>", "\<CR>"], 60)
+	Check(['b', "\<C-E>", "\<CR>"], 60)
+	# The next item is selected when the selected one no longer matches
+	Check(["\<Down>", 'b', "\<CR>"], 60)
+	Check(["\<Down>", 'b', 'c', "\<CR>"], 60)
+	Check(["\<Down>", 'a', "\<CR>"], 60)
+	Check(["\<Down>", "\<Down>", 'b', "\<Up>", "\<CR>"], 60)
+	Check(["\<C-N>", "\<C-P>", 'b', "\<CR>"], 60)
+	Check(["\<Down>", 'x', "\<CR>"], 60)
+	# Without typing on
+	Check(["\<CR>"], 60)
+	TypeKeys(bnr, ["\<Esc>"])
+	results->add(result)
+      }, ['--completion'])
+    endfor
+    assert_equal(21, results[0]->len())
+    assert_equal(['fb', ''], results[0][0][1])
+    assert_equal(['fb', 'new'], results[0][5][1])
+    assert_equal(noNewline ? ['fba'] : ['fba', ''], results[0][8][1])
+    assert_match('noinsert,noselect', results[0][0][2])
+    for i in range(results[0]->len())
+      assert_equal(results[0][i], results[1][i], $'{noNewline} {i}')
+    endfor
+  endfor
+enddef
+
+# Another menu that the user or a plugin has opened is left alone
+def g:Test_Completion_MaxItems_OtherMenu()
+  var labels = ['faa', 'fab', 'fac', 'foa', 'fob', 'foc']
+  var setup =<< trim END
+    g:LspOptionsSet({maxCompletionItems: 3, noNewlineInCompletion: true})
+    inoremap <F4> <Cmd>call complete(col('.') - 1, ['fox', 'four', 'fix'])<CR>
+    inoremap <F6> <Cmd>let g:other = v:true<CR>
+    def OtherPlugin()
+      if g:->get('other', false) && complete_info(['items']).items->len() == 3
+	  && getline('.') =~ 'fo$'
+	['foxes', 'forty', 'foil', 'folio']->complete(col('.') - 2)
+      endif
+    enddef
+    autocmd TextChangedP * OtherPlugin()
+  END
+  WithGotoVim(CompletionVimLines(labels, setup), (bnr) => {
+    TypeKeys(bnr, ['iforest fork', "\<CR>", 'f'])
+    sleep 60m
+    TypeKeys(bnr, ["\<F2>"])
+    sleep 100m
+    assert_equal(['faa', 'fab', 'fac'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ["\<C-X>\<C-N>"])
+    assert_equal(['forest', 'fork'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ['o'])
+    assert_equal(['forest', 'fork'], MenuAndLines(bnr)[0])
+
+    TypeKeys(bnr, ["\<C-E>", "\<BS>"])
+    sleep 100m
+    assert_equal(['faa', 'fab', 'fac'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ["\<F4>"])
+    assert_equal(['fox', 'four', 'fix'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ['o'])
+    assert_equal(['fox', 'four'], MenuAndLines(bnr)[0])
+
+    # A menu opened from an autocommand doesn't trigger CompleteDone
+    TypeKeys(bnr, ["\<BS>"])
+    sleep 100m
+    assert_equal(['faa', 'fab', 'fac'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ["\<F6>", 'o'])
+    TypeKeys(bnr, ['r'])
+    assert_equal(['forty'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ["\<Esc>"])
+  }, ['--completion'])
+enddef
+
+# After giving up on omni-completion by typing on, there is a menu for the next
+# letter
+def g:Test_Completion_OmniAbort()
+  var setup =<< trim END
+    g:LspOptionsSet({noNewlineInCompletion: true})
+    set omnifunc=g:LspOmniFunc
+  END
+  WithGotoVim(CompletionVimLines(['foo', 'fob', 'fab'], setup), (bnr) => {
+    TypeKeys(bnr, ['i', 'f', "\<C-X>\<C-O>", 'o'])
+    sleep 200m
+    TypeKeys(bnr, ["\<F2>"])
+    sleep 100m
+    assert_equal([['fob', 'foo'], ['fo']], MenuAndLines(bnr)[ : 1])
+    TypeKeys(bnr, ["\<Esc>"])
+  }, ['--completion'])
+enddef
+
+# The menu still appears after a command with CTRL-O
+def g:Test_Completion_CtrlO()
+  WithGotoVim(CompletionVimLines(['foo', 'fob', 'g'], []), (bnr) => {
+    TypeKeys(bnr, ['i', 'f', "\<C-O>:let x = 1\<CR>"])
+    TypeKeys(bnr, ["\<F2>"])
+    sleep 100m
+    assert_equal([['fob', 'foo'], ['f']], MenuAndLines(bnr)[ : 1])
+    TypeKeys(bnr, ["\<Esc>"])
+  }, ['--completion'])
+enddef
+
+# An item without "filterText" is matched with the text it inserts, or with its
+# label if it is a snippet
+def g:Test_Completion_FilterText()
+  for matcher in ['case', 'icase', 'fuzzy']
+    WithCompletion('', (lspserver) => {
+      var items = [{label: 'clg', insertText: 'console.log($1)',
+		    insertTextFormat: 2},
+		   {label: 'log', insertText: 'clog($1)', insertTextFormat: 2},
+		   {label: 'clear'},
+		   {label: 'cls', insertText: 'console.clear'},
+		   {label: '-clan', insertText: 'clan'},
+		   {label: 'x', filterText: 'clx', insertText: 'y'},
+		   {label: 'cly', filterText: 'nope'}]
+      # "console.clear" is a fuzzy match for "cl"
+      var expected = matcher == 'fuzzy' ? ['-clan', 'clear', 'clg', 'cls', 'x']
+					: ['-clan', 'clear', 'clg', 'x']
+      # Typed before the reply, and with the reply used again
+      Typed('c')
+      sleep 120m
+      Typed('cl')
+      StubReply(lspserver, 0, {result: items})
+      var Labels = () => complete_info(['items']).items
+	->mapnew((_, item) => item.user_data.label)->sort()
+      assert_equal(expected, Labels(), matcher)
+      Typed('c')
+      Typed('cl')
+      assert_equal(expected, Labels(), matcher)
+      assert_equal(1, CompletionRequests()->len())
+    }, {completionMatcher: matcher})
+  endfor
+enddef
+
+# Some servers send null for a value that they could leave out
+def g:Test_Completion_NullFields()
+  var edit = {range: {start: {line: 0, character: 0},
+		      end: {line: 0, character: 1}}, newText: 'fte'}
+  for matcher in ['case', 'icase', 'fuzzy']
+    for lazyDoc in [true, false]
+      WithCompletion('', (lspserver) => {
+	lspserver.completionLazyDoc = lazyDoc
+	var items: list<dict<any>> = [{label: 'fob', sortText: null},
+				      {label: 'foo', sortText: null}]
+	for field in ['filterText', 'insertText', 'detail', 'documentation',
+		      'labelDetails', 'kind', 'tags', 'preselect',
+		      'insertTextFormat', 'insertTextMode', 'textEdit',
+		      'additionalTextEdits', 'commitCharacters', 'command',
+		      'data', 'deprecated', 'textEditText']
+	  items->add({label: $'fz{field}', [field]: null})
+	endfor
+	items->add({label: 'fte', textEdit: edit, filterText: null,
+		    insertText: null, sortText: null})
+	Typed('f')
+	StubReply(lspserver, 0, {result: items})
+	assert_equal(items->mapnew((_, item) => item.label)->sort(),
+		     MenuWords()->sort(), $'{matcher} {lazyDoc}')
+	if matcher != 'fuzzy'
+	  Typed('fo')
+	  assert_equal(['fob', 'foo'], MenuWords())
+	  Typed('ft')
+	  assert_equal(['fte'], MenuWords())
+	endif
+      }, {completionMatcher: matcher})
+    endfor
+  endfor
+enddef
+
+# Starting the server again doesn't add the autocommands once more
+def g:Test_Completion_Autocmds()
+  WithHoldingServer((lspserver) => {
+    var Count = () => autocmd_get({group: 'LSPBufferAutocmds'})
+      ->filter((_, acmd) => acmd.cmd =~ 'Compl')->len()
+    var count = Count()
+    assert_true(count > 0)
+    completion.BufferInit(lspserver, bufnr(), &filetype)
+    completion.BufferInit(lspserver, bufnr(), &filetype)
+    assert_equal(count, Count())
+    # Others for the same event are still there
+    assert_equal(1, autocmd_get({group: 'LSPBufferAutocmds',
+				 event: 'InsertLeave'})
+      ->filter((_, acmd) => acmd.cmd =~ 'LspLeftInsertMode')->len())
+  }, ['--completion'])
+enddef
+
+# When the server never replies to a request, another is sent in the end
+def g:Test_Completion_NoReply()
+  WithCompletion('', (lspserver) => {
+    Typed('f')
+    sleep 150m
+    Typed('fo')
+    assert_equal(1, CompletionRequests()->len())
+    sleep 3
+    Typed('foo')
+    assert_equal([[1, 1], [3, 1]], CompletionRequests())
+    assert_equal([0], CancelledRequests())
+    # Wait for this one again
+    sleep 150m
+    Typed('foob')
+    assert_equal(2, CompletionRequests()->len())
+    StubReply(lspserver, 1, {result: StubItems(['foobar', 'food'])})
+    assert_equal(['foobar'], MenuWords())
+  })
 enddef
 
 # A server for the maxDiagnostics tests, with a buffer named "fname" to use it

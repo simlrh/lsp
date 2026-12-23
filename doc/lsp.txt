@@ -1908,6 +1908,16 @@ keepFocusInReferences	|Boolean| option.  Focus on the location list window
 			after LspShowReferences.
 			By default this is set to true.
 
+						*lsp-opt-maxCompletionItems*
+maxCompletionItems	|Number| option. Maximum number of items in the
+			completion menu that opens automatically (see
+			|lsp-opt-autoComplete|).  Making a menu with thousands
+			of items is slow.  The items that are left out are the
+			ones at the end of the menu, they are added when you
+			type more of the word while no item is selected.
+			When this is zero there is no limit.
+			By default this is set to 1000.
+
 						*lsp-opt-maxDiagnostics*
 maxDiagnostics		|Number| option. Maximum number of diagnostics to
 			keep for a buffer from each server, as processing
@@ -2386,6 +2396,20 @@ keyword immediately preceding the cursor (refer to 'iskeyword' setting) and
 then filters the list of completion items received from the language server
 based on this keyword.  The resulting filtered list is displayed as the
 completion menu.
+
+When you type more of the keyword before the language server has replied, or
+after the menu was closed, the plugin uses the same reply, unless the server
+has marked it as incomplete or nothing in it matches.  A request which is not
+needed anymore is cancelled, for example after going on to the next word, and
+its reply is ignored.  During the first 100 milliseconds of waiting for a reply
+a new request replaces the previous one for each character typed.  This is 300
+milliseconds if the language server has sent a reply with more than 5000 items,
+which takes Vim a while to decode.  When there is no reply after three seconds,
+typing the next character sends a new request.
+
+An item matches the keyword when its "filterText" starts with it.  For an item
+without "filterText" the text it inserts is used, or the label if it is a
+snippet.
 
 It's worth noting that different language servers handle completion filtering
 in distinct ways. Some servers perform the filtering directly on the

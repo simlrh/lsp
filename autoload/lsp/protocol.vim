@@ -6,6 +6,9 @@ vim9script
 # Refer to https://microsoft.github.io/language-server-protocol/specification
 # for the Language Server Protocol (LSP) specification.
 
+# ErrorCodes
+export const ErrorCodeRequestCancelled = -32800
+
 # TextDocumentSyncKind
 export const TextDocumentSyncKindNone = 0
 export const TextDocumentSyncKindFull = 1

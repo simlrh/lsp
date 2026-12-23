@@ -104,6 +104,10 @@ export var lspOptions: dict<any> = {
   # Allowed valuse: 'default' | 'truncate' | 'wrap' (default is 'default')
   diagVirtualTextWrap: 'default',
 
+  # Max number of items in the automatic completion menu.  Items that are left out
+  # are added when typing on.  When zero there is no limit.
+  maxCompletionItems: 1000,
+
   # Max number of diagnostics to process when receiving diagnostic notifications
   # from the server, processing many hundreds of diagnostics is slow, especially
   # when offset positions also need to be decoded
