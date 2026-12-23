@@ -2425,6 +2425,80 @@ def g:Test_ProcessDiagHandler_Params()
   :%bw!
 enddef
 
+# The same diagnostics for the same text leave the signs alone
+def g:Test_SameDiagsAreNotRedrawn()
+  if prop_type_get('LspDiagInlineError')->empty()
+    diag.InitOnce()
+  endif
+  :silent! edit XsameDiags.c
+  setline(1, ['one', 'two', 'three'])
+  var lspserver = MakeTestLspServer([])
+  lspserver.featureEnabled = (_) => true
+  g:LspOptionsSet({autoHighlightDiags: true})
+  var uri = util.LspBufnrToUri(bufnr())
+  var Signs = () => sign_getplaced(bufnr(), {group: 'LSPDiag'})[0].signs
+			->mapnew((_, s) => s.id)
+  var Notify = (lnums: list<number>) => {
+    diag.DiagNotification(lspserver, uri,
+      lnums->mapnew((_, n) => MakeDiag(n, 1, $'error {n}')), 'push')
+  }
+  var updates = [0]
+  g:LspSameDiagsUpdates = updates
+  augroup SameDiags
+    autocmd User LspDiagsUpdated g:LspSameDiagsUpdates[0] += 1
+  augroup END
+
+  Notify([1, 9])
+  var signs = Signs()
+  assert_equal(2, signs->len())
+  Notify([1, 9])
+  assert_equal(signs, Signs())
+  # User scripts are still told
+  assert_equal(2, updates[0])
+
+  Notify([1])
+  assert_equal(1, Signs()->len())
+  Notify([])
+  assert_equal([], Signs())
+  Notify([1])
+  assert_equal(1, Signs()->len())
+
+  # An edit can move or remove signs
+  sign_unplace('LSPDiag', {buffer: bufnr()})
+  setline(2, 'changed')
+  Notify([1])
+  assert_equal(1, Signs()->len())
+
+  # Leaving insert mode with CTRL-C doesn't fire InsertLeave
+  Notify([])
+  g:LspSameDiagsNotify = () => Notify([2])
+  feedkeys("i\<Cmd>call g:LspSameDiagsNotify()\<CR>\<C-C>", 'xt')
+  assert_equal([], Signs())
+  Notify([2])
+  assert_equal(1, Signs()->len())
+  unlet g:LspSameDiagsNotify
+
+  # A message from another server after the buffer has become shorter
+  var SignLines = () => sign_getplaced(bufnr(), {group: 'LSPDiag'})[0].signs
+			->mapnew((_, s) => s.lnum)
+  var lspserver2 = MakeTestLspServer([])
+  lspserver2.id = lspserver.id + 1000
+  lspserver2.featureEnabled = (_) => true
+  Notify([9])
+  assert_equal([3], SignLines())
+  :3delete
+  diag.DiagNotification(lspserver2, uri, [], 'push')
+  Notify([9])
+  assert_equal([2], SignLines())
+  assert_equal(1, diag.GetDiagsByLine(bufnr(), 2)->len())
+
+  autocmd! SameDiags
+  augroup! SameDiags
+  unlet g:LspSameDiagsUpdates
+  ClearBufferDiagnostics()
+  :%bw!
+enddef
+
 # Run "Fn" with a stub language server that holds back its replies until
 # StubReply() is called.  Edits Xgoto.txt with the cursor on "two" and turns
 # off the "g:LSPTest" shortcut, so that rpc_a() is really asynchronous.

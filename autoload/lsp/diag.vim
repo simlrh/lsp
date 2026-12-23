@@ -22,7 +22,10 @@ import './offset.vim'
 #     lspServer1Id: { [lnum]: [diag, diag diag] },
 #     lspServer2Id: { [lnum]: [diag, diag diag] },
 #   },
-#   sortedDiagnostics: [lspServer1.diags, ...lspServer2.diags]->sort()
+#   sortedDiagnostics: [lspServer1.diags, ...lspServer2.diags]->sort(),
+#   changedticks: {
+#     lspServer1Id: b:changedtick when its diagnostics were last updated,
+#   },
 # }
 var diagsMap: dict<dict<any>> = {}
 
@@ -429,13 +432,17 @@ def AleHook(bnr: number)
   timer_start(0, function('SendAleDiags', [bnr]))
 enddef
 
+# Placing signs is postponed in insert mode and replace mode
+def InTextChangedMode(): bool
+  return ['i', 'R', 'Rv']->index(mode()) >= 0
+enddef
+
 # New LSP diagnostic messages received from the server for a file.
 # Update the signs placed in the buffer for this file
 export def ProcessNewDiags(bnr: number)
   DiagsUpdateLocList(bnr)
 
-  var curmode: string = mode()
-  var textChangedMode: bool = (curmode == 'i' || curmode == 'R' || curmode == 'Rv')
+  var textChangedMode: bool = InTextChangedMode()
 
   var lspOpts = opt.lspOptions
   if lspOpts.aleSupport
@@ -457,7 +464,15 @@ export def ProcessNewDiags(bnr: number)
     return
   endif
 
+  setbufvar(bnr, 'LspDiagsUpdatePending', false)
   DiagsRefresh(bnr)
+enddef
+
+# Notify user scripts that diags has been updated
+def NotifyDiagsUpdated()
+  if exists('#User#LspDiagsUpdated')
+    :doautocmd <nomodeline> User LspDiagsUpdated
+  endif
 enddef
 
 # process a diagnostic notification message from the LSP server
@@ -502,16 +517,35 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
   # the diagnostics below to the first line. So always load the buffer first.
   bnr->bufload()
 
-  var lastlnum: number = bnr->getbufinfo()[0].linecount
+  # Some servers send a message for each part of a file that they have checked.
+  # Without an edit, which can move or remove the signs, there is nothing to
+  # update if the diagnostics are the same.  Unless the signs still have to be
+  # placed: leaving insert mode with CTRL-C doesn't do that.
+  var changedtick: number = bnr->getbufvar('changedtick')
+  var changedticks: dict<number> = diagsMap->has_key(bnr) ?
+      diagsMap[bnr].changedticks : {}
+  if kindDiags->has_key(sync_kind) && kindDiags[sync_kind] == newDiags
+      && changedticks->get(serverId, -1) == changedtick
+      && (InTextChangedMode() || !bnr->getbufvar('LspDiagsUpdatePending', false))
+    NotifyDiagsUpdated()
+    return
+  endif
+
+  # Only when needed, as getbufinfo() lists every sign in the buffer
+  var lastlnum: number = 0
   kindDiags[sync_kind] = newDiags
   serverDiags[serverId] = kindDiags
+  changedticks[serverId] = changedtick
 
   # store the diagnostic for each line separately
   var diagsByLnum: dict<list<dict<any>>> = {}
   for diag in CombineDiags(kindDiags)
     var d_start = diag.range.start
-    if d_start.line + 1 > lastlnum
+    if bnr->getbufline(d_start.line + 1)->empty()
       # Make sure the line number is a valid buffer line number
+      if lastlnum == 0
+	lastlnum = bnr->getbufinfo()[0].linecount
+      endif
       d_start.line = lastlnum - 1
     endif
 
@@ -537,15 +571,12 @@ export def DiagNotification(lspserver: dict<any>, uri: string, diags_arg: list<d
   diagsMap[bnr] = {
     sortedDiagnostics: sortedDiags,
     serverDiagnosticsByLnum: serverDiagsByLnum,
-    serverDiagnostics: serverDiags
+    serverDiagnostics: serverDiags,
+    changedticks: changedticks
   }
 
   ProcessNewDiags(bnr)
-
-  # Notify user scripts that diags has been updated
-  if exists('#User#LspDiagsUpdated')
-    :doautocmd <nomodeline> User LspDiagsUpdated
-  endif
+  NotifyDiagsUpdated()
 enddef
 
 # get the count of error in the current buffer

@@ -111,6 +111,10 @@ enddef
 
 # convert an url encoded string to a normal string
 def UriDecode(str: string): string
+  if str->stridx('%') < 0
+    return str
+  endif
+
   var parts: list<string> = []
   var i: number = 0
   var byte_array: list<number> = []

@@ -660,6 +660,9 @@ export def ProcessMessage(lspserver: dict<any>): void
   endif
 
   var msg: dict<any> = lspserver.data
+  # Vim checks the type of everything in a Dict that is passed to a function.
+  # A message can be long, so don't let it look there each time.
+  lspserver.data = ''
   var msgKind = ValidateAndClassifyMessage(lspserver, msg)
   if msgKind == 'invalid'
     return
@@ -674,7 +677,7 @@ export def ProcessMessage(lspserver: dict<any>): void
     lspserver.processRequest(msg)
   elseif msgKind == 'notification'
     # notification message from the server
-    lspserver.processNotif(msg)
+    ProcessNotif(lspserver, msg)
   endif
 enddef
 

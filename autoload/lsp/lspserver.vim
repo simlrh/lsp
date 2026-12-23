@@ -54,7 +54,7 @@ def Output_cb(lspserver: dict<any>, chan: channel, msg: any): void
     endif
   endif
   lspserver.data = msg
-  lspserver.processMessage()
+  handlers.ProcessMessage(lspserver)
 enddef
 
 # LSP server error output handler
@@ -115,7 +115,10 @@ def StartServer(lspserver: dict<any>, bnr: number): number
 		out_mode: 'lsp',
 		err_mode: 'raw',
 		noblock: 1,
-		out_cb: function(Output_cb, [lspserver]),
+		# Not a partial: Vim checks the type of each argument, item by
+		# item, and does it twice for a partial.  That takes long for
+		# "lspserver", and some servers send many messages.
+		out_cb: (chan, msg) => Output_cb(lspserver, chan, msg),
 		err_cb: function(Error_cb, [lspserver]),
 		exit_cb: function(Exit_cb, [lspserver])}
 
