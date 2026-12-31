@@ -1938,7 +1938,9 @@ maxDiagnostics		|Number| option. Maximum number of diagnostics to
 
 					*lsp-opt-noNewlineInCompletion*
 noNewlineInCompletion	|Boolean| option.  Suppress adding a new line on
-			completion selection with <CR>.
+			completion selection with <CR>.  When no item is
+			selected, <CR> closes the menu and adds a new line.
+			An existing insert mode mapping for <CR> is kept.
 			By default this is set to false.
 
 						*lsp-opt-omniComplete*

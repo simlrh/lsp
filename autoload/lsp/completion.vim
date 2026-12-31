@@ -1488,6 +1488,11 @@ export def BufferInit(lspserver: dict<any>, bnr: number, ftype: string)
     # <Enter> in insert mode stops completion and inserts a <Enter>
     if !opt.lspOptions.noNewlineInCompletion
       :inoremap <expr> <buffer> <CR> pumvisible() ? "\<C-Y>\<CR>" : "\<CR>"
+    elseif maparg('<CR>', 'i')->empty()
+      # <Enter> only stops completion if an item is selected.  Without this
+      # mapping Vim often doesn't insert a <Enter> when no item is selected.
+      # Don't replace a mapping of the user.
+      :inoremap <expr> <buffer> <CR> pumvisible() && complete_info(['selected']).selected == -1 ? "\<C-Y>\<CR>" : "\<CR>"
     endif
 
     # Trigger 24x7 insert mode completion when text is changed

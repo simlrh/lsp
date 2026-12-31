@@ -3684,11 +3684,30 @@ def g:Test_Completion_MaxItems_Enter()
     assert_equal(['fb', ''], results[0][0][1])
     assert_equal(['fb', 'new'], results[0][5][1])
     assert_equal(noNewline ? ['fba'] : ['fba', ''], results[0][8][1])
+    # No item is selected any more, or the menu is as it was opened
+    assert_equal(['fb', ''], results[0][11][1])
+    assert_equal(['f', ''], results[0][20][1])
     assert_match('noinsert,noselect', results[0][0][2])
     for i in range(results[0]->len())
       assert_equal(results[0][i], results[1][i], $'{noNewline} {i}')
     endfor
   endfor
+enddef
+
+# With "noNewlineInCompletion" a mapping of the user for <Enter> is kept
+def g:Test_Completion_NoNewline_UserMapping()
+  var setup =<< trim END
+    g:LspOptionsSet({noNewlineInCompletion: true})
+    inoremap <expr> <CR> pumvisible() ? "\<C-Y>mine" : "\<CR>"
+  END
+  WithGotoVim(CompletionVimLines(['foo', 'fob'], setup), (bnr) => {
+    TypeKeys(bnr, ['i', 'f', "\<F2>"])
+    sleep 100m
+    assert_equal(['fob', 'foo'], MenuAndLines(bnr)[0])
+    TypeKeys(bnr, ["\<CR>"])
+    assert_equal(['fmine'], MenuAndLines(bnr)[1])
+    TypeKeys(bnr, ["\<Esc>"])
+  }, ['--completion'])
 enddef
 
 # Another menu that the user or a plugin has opened is left alone
